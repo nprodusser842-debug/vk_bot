@@ -1,0 +1,4 @@
+vk_api>=11.9
+openai>=1.40
+python-dotenv>=1.0
+tzdata>=2024.1

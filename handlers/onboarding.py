@@ -75,8 +75,7 @@ def _norm(text: str) -> str:
 
 def _save(user_id: int, state: str, draft: dict) -> None:
     """
-    Всегда передаём в БД ПОЛНЫЙ черновик. Так результат не зависит от того,
-    делает update_fsm_state merge или полную замену draft.
+    Всегда передаём в БД ПОЛНЫЙ черновик (update_fsm_state дописывает его поверх старого).
     """
     db.update_fsm_state(user_id, state, draft)
 
@@ -225,9 +224,10 @@ def parse_equipment(text: str) -> Optional[set]:
     """
     low = _norm(text)
 
+    # «Все, кроме 7, 9» (и «кроме 7, 9» без слова «все» — тоже значит «всё, кроме»)
     if "кроме" in low:
         before, after = low.split("кроме", 1)
-        if re.search(r"\bвсе\b", before):
+        if not re.search(r"\d", before):
             return ALL_EQUIPMENT_TAGS - _numbers_to_tags(after)
 
     if re.search(r"\bвсе\b", low) and not re.search(r"\d", low):

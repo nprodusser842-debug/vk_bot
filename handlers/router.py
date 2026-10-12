@@ -1,0 +1,231 @@
+"""
+Маршрутизация входящих сообщений: онбординг -> команды -> отчёты о тренировках.
+К VK этот модуль не привязан: ответы уходят через переданную функцию send(text, keyboard=None),
+поэтому всю логику можно проверять тестами без сети.
+"""
+
+import datetime
+import logging
+import os
+import re
+import threading
+import time
+from collections import deque
+from typing import Callable, Deque, Dict, Optional, Tuple
+
+from core import coach, generator, llm
+from db import database as db
+from handlers import onboarding
+
+log = logging.getLogger("trainer-bot.router")
+
+Send = Callable[..., None]  # send(text, keyboard=None)
+
+MAX_LLM_CALLS_PER_DAY = int(os.getenv("MAX_LLM_CALLS_PER_DAY", "40"))  # защита от лишних трат на DeepSeek
+RATE_LIMIT_MESSAGES = 10   # не больше стольких сообщений ...
+RATE_LIMIT_WINDOW = 60.0   # ... за столько секунд от одного пользователя
+
+HELP_TEXT = (
+    "Я — AI-тренер. Как мной пользоваться:\n"
+    "• После тренировки пришли отчёт: упражнения и веса, например «Жим 80 3х8, присед 90 3х6» "
+    "или «Всё по плану». Я проверю отчёт и пересчитаю веса на следующую тренировку.\n"
+    "• Если пропустил тренировку — так и напиши.\n"
+    "• Ошиблся в отчёте — напиши «Исправление: ...» и что именно поправить.\n\n"
+    "Команды:\n"
+    "/my_program — моя программа и текущие веса\n"
+    "/generate — составить новую программу (заменит текущую)\n"
+    "/reset — заново пройти анкету\n"
+    "/help — эта подсказка"
+)
+REPORT_HINT = (
+    "Не похоже на отчёт о тренировке. Пришли упражнения с весами, например «Жим 80 3х8, присед 90 3х6», "
+    "или напиши «Всё по плану». Подсказка по командам — /help."
+)
+GENERATION_FAIL_TEXT = (
+    "⚠️ Не получилось составить программу (сервис временно недоступен). "
+    "Попробуй ещё раз через минуту командой /generate."
+)
+CUSTOM_FAIL_TEXT = (
+    "⚠️ Не смог разобрать твою программу. Пришли её ещё раз одним сообщением: "
+    "по строке на упражнение, с подходами, повторениями и весом. Или напиши /generate — составлю программу сам."
+)
+DAILY_LIMIT_TEXT = "На сегодня лимит обращений к тренеру исчерпан. Попробуй завтра."
+GENERIC_ERROR_TEXT = "⚠️ Что-то пошло не так на моей стороне. Попробуй ещё раз через минуту."
+
+
+# ======================================================================
+# Лимиты
+# ======================================================================
+
+_rate_lock = threading.Lock()
+_rate_hits: Dict[int, Deque[float]] = {}
+_rate_warned: Dict[int, float] = {}
+
+
+def check_rate_limit(user_id: int, now: Optional[float] = None) -> str:
+    """'ok' — обрабатываем, 'warn' — первый отказ в окне (стоит ответить), 'drop' — молча игнорируем."""
+    now = time.monotonic() if now is None else now
+    with _rate_lock:
+        hits = _rate_hits.setdefault(user_id, deque())
+        while hits and now - hits[0] > RATE_LIMIT_WINDOW:
+            hits.popleft()
+        if len(hits) < RATE_LIMIT_MESSAGES:
+            hits.append(now)
+            return "ok"
+        if now - _rate_warned.get(user_id, -RATE_LIMIT_WINDOW) > RATE_LIMIT_WINDOW:
+            _rate_warned[user_id] = now
+            return "warn"
+        return "drop"
+
+
+_usage_lock = threading.Lock()
+_usage: Dict[int, Tuple[str, int]] = {}
+
+
+def _take_llm_slot(user_id: int, today: str) -> bool:
+    """Учитывает обращение к модели; False, если дневной лимит пользователя исчерпан."""
+    with _usage_lock:
+        day, count = _usage.get(user_id, (today, 0))
+        if day != today:
+            day, count = today, 0
+        if count >= MAX_LLM_CALLS_PER_DAY:
+            return False
+        _usage[user_id] = (day, count + 1)
+        return True
+
+
+# ======================================================================
+# Вспомогательное
+# ======================================================================
+
+def clean_markdown(text: str) -> str:
+    """VK не рендерит Markdown — убираем разметку, если модель всё же её вставила."""
+    text = re.sub(r"\*\*|__|`", "", text)
+    text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
+    return text.strip()
+
+
+def looks_like_report(text: str) -> bool:
+    low = text.lower().replace("ё", "е")
+    return bool(re.search(r"\d", low) or re.search(r"план|пропуск|пропуст|пропущ|исправлен", low))
+
+
+# ======================================================================
+# Сценарии
+# ======================================================================
+
+def _generate_program(user_id: int, now: datetime.datetime, send: Send) -> None:
+    if not _take_llm_slot(user_id, now.date().isoformat()):
+        send(DAILY_LIMIT_TEXT)
+        return
+    send("⏳ Составляю программу под твой профиль, это займёт до минуты…")
+    try:
+        prog = generator.generate_program_for_user(user_id)
+        db.save_program(user_id, prog["title"], "ai_generated", prog["days"])
+    except (llm.LLMError, ValueError) as exc:
+        log.error("Генерация программы для %s не удалась: %s", user_id, exc)
+        send(GENERATION_FAIL_TEXT)
+        return
+    send(
+        "✅ Программа готова!\n\n" + coach.format_program_for_view(db.get_active_program(user_id)) + "\n\n"
+        "Рабочие веса мы подберём по твоим первым отчётам: после тренировки пришли, что и с каким весом ты сделал. "
+        "Подсказка по командам — /help."
+    )
+
+
+def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send: Send) -> None:
+    if not _take_llm_slot(user_id, now.date().isoformat()):
+        send(DAILY_LIMIT_TEXT)
+        return
+    send("⏳ Разбираю твою программу…")
+    try:
+        prog = generator.parse_custom_program(user_id, text)
+        db.save_program(user_id, prog["title"], "custom", prog["days"])
+    except (llm.LLMError, ValueError) as exc:
+        log.error("Импорт программы пользователя %s не удался: %s", user_id, exc)
+        send(CUSTOM_FAIL_TEXT)
+        return
+    send(
+        "✅ Программа импортирована!\n\n" + coach.format_program_for_view(db.get_active_program(user_id)) + "\n\n"
+        "Проверь упражнения и веса. Если что-то распознано неверно — напиши /reset и пришли программу заново."
+    )
+
+
+def _onboarding(user_id: int, text: str, user: dict, now: datetime.datetime, send: Send) -> None:
+    response, keyboard = onboarding.handle_onboarding_step(user_id, text, user)
+    if response == onboarding.ACTION_GENERATE_PROGRAM:
+        _generate_program(user_id, now, send)
+    elif response == onboarding.ACTION_PARSE_CUSTOM_PROGRAM:
+        _import_custom_program(user_id, text, now, send)
+    else:
+        send(response, keyboard)
+
+
+def _command(user_id: int, text: str, now: datetime.datetime, send: Send) -> None:
+    low = text.lower().split()
+    cmd = low[0] if low else ""
+    confirmed = len(low) > 1 and low[1] in ("да", "yes")
+
+    if cmd == "/my_program":
+        send(coach.format_program_for_view(db.get_active_program(user_id)))
+    elif cmd == "/generate":
+        prog = db.get_active_program(user_id)
+        if db.get_user_profile(user_id) is None:
+            send("Сначала нужна анкета. Напиши /reset и ответь на вопросы.")
+        elif prog and not confirmed:
+            send(
+                f"⚠️ У тебя уже есть программа «{prog['title']}». Новая заменит её, а накопленные веса пропадут. "
+                "Если уверен — напиши «/generate да»."
+            )
+        else:
+            _generate_program(user_id, now, send)
+    else:
+        send(HELP_TEXT)
+
+
+def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send) -> None:
+    """Обрабатывает одно входящее сообщение. now — текущее время в часовом поясе бота."""
+    text = (text or "").strip()
+    low = text.lower()
+
+    if low == "/reset":
+        db.reset_fsm(user_id)
+        send("Анкета сброшена, начинаем заново. Твоя текущая программа сохранится, пока ты не выберешь новую.")
+        _onboarding(user_id, "", db.get_or_create_user(user_id), now, send)
+        return
+
+    user = db.get_or_create_user(user_id)
+
+    if low in ("/help", "помощь") and user["fsm_state"] == "ACTIVE":
+        send(HELP_TEXT)
+        return
+
+    # 1. Анкета
+    if user["fsm_state"] != "ACTIVE":
+        _onboarding(user_id, text, user, now, send)
+        return
+
+    # 2. Команды
+    if text.startswith("/"):
+        _command(user_id, text, now, send)
+        return
+
+    # 3. Нет программы (например, генерация не удалась): принимаем программу текстом
+    if db.get_active_program(user_id) is None:
+        if len(text) >= onboarding.MIN_PROGRAM_LEN:
+            _import_custom_program(user_id, text, now, send)
+        else:
+            send(coach.NO_PROGRAM_TEXT)
+        return
+
+    # 4. Отчёт о тренировке
+    if not text:
+        send("Пришли отчёт текстом: что и с какими весами ты сделал.")
+        return
+    if not looks_like_report(text):
+        send(REPORT_HINT)
+        return
+    if not _take_llm_slot(user_id, now.date().isoformat()):
+        send(DAILY_LIMIT_TEXT)
+        return
+    send(clean_markdown(coach.process_workout_report(user_id, text, now)))
