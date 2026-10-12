@@ -13,7 +13,9 @@ import html
 import logging
 import logging.handlers
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -78,6 +80,7 @@ class Bot:
     def __init__(self, token: str):
         self.vk_session = vk_api.VkApi(token=token)
         self.vk = self.vk_session.get_api()
+        self.upload = vk_api.VkUpload(self.vk_session)
         self._send_lock = threading.Lock()          # vk_api не потокобезопасен
         self._user_locks = defaultdict(threading.Lock)  # сообщения одного пользователя — строго по очереди
         self._user_locks_guard = threading.Lock()
@@ -99,6 +102,27 @@ class Bot:
                 log.warning("VK не принял сообщение для %s: %s", user_id, exc)
                 return
 
+    def send_document(self, user_id: int, filename: str, data: bytes) -> None:
+        """Загружает .docx в VK и отправляет пользователю. Для токена сообщества нужно право «Документы»."""
+        tmp_dir = tempfile.mkdtemp(prefix="vkbot_")
+        try:
+            path = os.path.join(tmp_dir, "plan.docx")  # ASCII-имя на диске; красивое название уходит в title
+            with open(path, "wb") as f:
+                f.write(data)
+            with self._send_lock:
+                saved = self.upload.document_message(path, title=filename, peer_id=user_id)
+                if isinstance(saved, list):
+                    saved = saved[0]
+                doc = saved.get("doc", saved)
+                attachment = f"doc{doc['owner_id']}_{doc['id']}"
+                if doc.get("access_key"):
+                    attachment += f"_{doc['access_key']}"
+                self.vk.messages.send(
+                    user_id=user_id, random_id=get_random_id(), message="📎 План в Word", attachment=attachment
+                )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     # ---------- обработка ----------
 
     def _user_lock(self, user_id: int) -> threading.Lock:
@@ -111,6 +135,7 @@ class Bot:
                 router.handle_message(
                     user_id, text, datetime.datetime.now(TZ),
                     lambda msg, keyboard=None: self.send(user_id, msg, keyboard),
+                    lambda filename, data: self.send_document(user_id, filename, data),
                 )
             except Exception:
                 log.exception("Ошибка при обработке сообщения пользователя %s", user_id)

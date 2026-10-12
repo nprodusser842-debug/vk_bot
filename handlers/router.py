@@ -13,13 +13,14 @@ import time
 from collections import deque
 from typing import Callable, Deque, Dict, Optional, Tuple
 
-from core import coach, generator, llm
+from core import coach, docs, generator, llm
 from db import database as db
 from handlers import onboarding
 
 log = logging.getLogger("trainer-bot.router")
 
 Send = Callable[..., None]  # send(text, keyboard=None)
+SendFile = Optional[Callable[[str, bytes], None]]  # send_file(имя_файла, содержимое .docx)
 
 MAX_LLM_CALLS_PER_DAY = int(os.getenv("MAX_LLM_CALLS_PER_DAY", "40"))  # защита от лишних трат на DeepSeek
 RATE_LIMIT_MESSAGES = 10   # не больше стольких сообщений ...
@@ -110,11 +111,22 @@ def looks_like_report(text: str) -> bool:
     return bool(re.search(r"\d", low) or re.search(r"план|пропуск|пропуст|пропущ|исправлен", low))
 
 
+def _deliver_doc(doc: Optional[dict], send_file: SendFile) -> None:
+    """Отправляет Word-файл. Сбой здесь не должен ломать ответ: текст пользователь уже получил."""
+    if not doc or send_file is None:
+        return
+    try:
+        data = docs.build_docx(doc["title"], doc["sections"], doc.get("footer"))
+        send_file(doc["filename"], data)
+    except Exception:
+        log.exception("Не удалось отправить Word-файл")
+
+
 # ======================================================================
 # Сценарии
 # ======================================================================
 
-def _generate_program(user_id: int, now: datetime.datetime, send: Send) -> None:
+def _generate_program(user_id: int, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     if not _take_llm_slot(user_id, now.date().isoformat()):
         send(DAILY_LIMIT_TEXT)
         return
@@ -126,14 +138,16 @@ def _generate_program(user_id: int, now: datetime.datetime, send: Send) -> None:
         log.error("Генерация программы для %s не удалась: %s", user_id, exc)
         send(GENERATION_FAIL_TEXT)
         return
+    saved = db.get_active_program(user_id)
     send(
-        "✅ Программа готова!\n\n" + coach.format_program_for_view(db.get_active_program(user_id)) + "\n\n"
+        "✅ Программа готова!\n\n" + coach.format_program_for_view(saved) + "\n\n"
         "Рабочие веса мы подберём по твоим первым отчётам: после тренировки пришли, что и с каким весом ты сделал. "
         "Подсказка по командам — /help."
     )
+    _deliver_doc(coach.program_document(saved), send_file)
 
 
-def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send: Send) -> None:
+def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     if not _take_llm_slot(user_id, now.date().isoformat()):
         send(DAILY_LIMIT_TEXT)
         return
@@ -145,29 +159,34 @@ def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send
         log.error("Импорт программы пользователя %s не удался: %s", user_id, exc)
         send(CUSTOM_FAIL_TEXT)
         return
+    saved = db.get_active_program(user_id)
     send(
-        "✅ Программа импортирована!\n\n" + coach.format_program_for_view(db.get_active_program(user_id)) + "\n\n"
+        "✅ Программа импортирована!\n\n" + coach.format_program_for_view(saved) + "\n\n"
         "Проверь упражнения и веса. Если что-то распознано неверно — напиши /reset и пришли программу заново."
     )
+    _deliver_doc(coach.program_document(saved), send_file)
 
 
-def _onboarding(user_id: int, text: str, user: dict, now: datetime.datetime, send: Send) -> None:
+def _onboarding(user_id: int, text: str, user: dict, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     response, keyboard = onboarding.handle_onboarding_step(user_id, text, user)
     if response == onboarding.ACTION_GENERATE_PROGRAM:
-        _generate_program(user_id, now, send)
+        _generate_program(user_id, now, send, send_file)
     elif response == onboarding.ACTION_PARSE_CUSTOM_PROGRAM:
-        _import_custom_program(user_id, text, now, send)
+        _import_custom_program(user_id, text, now, send, send_file)
     else:
         send(response, keyboard)
 
 
-def _command(user_id: int, text: str, now: datetime.datetime, send: Send) -> None:
+def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     low = text.lower().split()
     cmd = low[0] if low else ""
     confirmed = len(low) > 1 and low[1] in ("да", "yes")
 
     if cmd == "/my_program":
-        send(coach.format_program_for_view(db.get_active_program(user_id)))
+        prog = db.get_active_program(user_id)
+        send(coach.format_program_for_view(prog))
+        if prog:
+            _deliver_doc(coach.program_document(prog), send_file)
     elif cmd == "/generate":
         prog = db.get_active_program(user_id)
         if db.get_user_profile(user_id) is None:
@@ -178,20 +197,20 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send) -> Non
                 "Если уверен — напиши «/generate да»."
             )
         else:
-            _generate_program(user_id, now, send)
+            _generate_program(user_id, now, send, send_file)
     else:
         send(HELP_TEXT)
 
 
-def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send) -> None:
-    """Обрабатывает одно входящее сообщение. now — текущее время в часовом поясе бота."""
+def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
+    """Обрабатывает одно входящее сообщение. now — время в часовом поясе бота; send_file — отправка Word-файла."""
     text = (text or "").strip()
     low = text.lower()
 
     if low == "/reset":
         db.reset_fsm(user_id)
         send("Анкета сброшена, начинаем заново. Твоя текущая программа сохранится, пока ты не выберешь новую.")
-        _onboarding(user_id, "", db.get_or_create_user(user_id), now, send)
+        _onboarding(user_id, "", db.get_or_create_user(user_id), now, send, send_file)
         return
 
     user = db.get_or_create_user(user_id)
@@ -202,18 +221,18 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send) 
 
     # 1. Анкета
     if user["fsm_state"] != "ACTIVE":
-        _onboarding(user_id, text, user, now, send)
+        _onboarding(user_id, text, user, now, send, send_file)
         return
 
     # 2. Команды
     if text.startswith("/"):
-        _command(user_id, text, now, send)
+        _command(user_id, text, now, send, send_file)
         return
 
     # 3. Нет программы (например, генерация не удалась): принимаем программу текстом
     if db.get_active_program(user_id) is None:
         if len(text) >= onboarding.MIN_PROGRAM_LEN:
-            _import_custom_program(user_id, text, now, send)
+            _import_custom_program(user_id, text, now, send, send_file)
         else:
             send(coach.NO_PROGRAM_TEXT)
         return
@@ -228,4 +247,7 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send) 
     if not _take_llm_slot(user_id, now.date().isoformat()):
         send(DAILY_LIMIT_TEXT)
         return
-    send(clean_markdown(coach.process_workout_report(user_id, text, now)))
+    docs_out: list = []
+    send(clean_markdown(coach.process_workout_report(user_id, text, now, doc_out=docs_out)))
+    for doc in docs_out:
+        _deliver_doc(doc, send_file)

@@ -117,8 +117,15 @@ class ParsersTest(unittest.TestCase):
         self.assertEqual(onboarding.parse_goal("Поддержание формы / ОФП"), "recomp")
         self.assertIsNone(onboarding.parse_goal("абракадабра"))
 
+    def test_experience(self):
+        self.assertEqual(onboarding.parse_experience("Новичок (до 6 месяцев)"), "beginner")
+        self.assertEqual(onboarding.parse_experience("Средний (от 6 месяцев до 2 лет)"), "intermediate")
+        self.assertEqual(onboarding.parse_experience("Опытный (больше 2 лет)"), "advanced")
+        self.assertEqual(onboarding.parse_experience("я начинающий"), "beginner")
+        self.assertIsNone(onboarding.parse_experience("не знаю"))
+
     def test_all_keyboards_build(self):
-        for state in ("STEP_GOAL", "STEP_INJURIES", "STEP_LOCATION", "STEP_PROGRAM_CHOICE"):
+        for state in ("STEP_GOAL", "STEP_EXPERIENCE", "STEP_INJURIES", "STEP_LOCATION", "STEP_PROGRAM_CHOICE"):
             self.assertTrue(onboarding.get_step_keyboard(state, {}))
 
 
@@ -300,22 +307,24 @@ class RouterTest(DbTestCase):
 
     def test_full_onboarding_to_generated_program(self):
         sent = self.run_flow(10, [
-            "Привет", "Набор массы (гипертрофия)", "Мужской, 27 лет, 182 см, 84 кг", "Все суставы здоровы ✅",
+            "Привет", "Набор массы (гипертрофия)", "Мужской, 27 лет, 182 см, 84 кг", "Опытный (больше 2 лет)", "Все суставы здоровы ✅",
             "Нет", "Нет", "Тренажерный зал 🏋️", "Все", "Составить мне с нуля 🤖",
         ])
         self.assertTrue(any("Программа готова" in m for m in sent))
         self.assertEqual(db.get_or_create_user(10)["fsm_state"], "ACTIVE")
         self.assertEqual(db.get_active_program(10)["source_type"], "ai_generated")
         self.assertIn("barbell", db.get_user_equipment(10))
+        self.assertEqual(db.get_user_profile(10)["training_exp"], "advanced")
 
     def test_custom_program_import(self):
         sent = self.run_flow(11, [
-            "Привет", "Сила (пауэрлифтинг)", "27 лет 182 см 84 кг", "Все суставы здоровы ✅", "Нет", "Нет",
+            "Привет", "Сила (пауэрлифтинг)", "27 лет 182 см 84 кг", "Новичок (до 6 месяцев)", "Все суставы здоровы ✅", "Нет", "Нет",
             "Дома 🏠", "Нет", "У меня есть своя программа 📋",
             "День 1:\n- Жим штанги лёжа: 3х8 (80 кг)\n- Присед: 3х8 (90 кг)",
         ])
         self.assertTrue(any("Программа импортирована" in m for m in sent))
         self.assertEqual(db.get_active_program(11)["source_type"], "custom")
+        self.assertEqual(db.get_user_profile(11)["training_exp"], "beginner")
 
     def test_generation_failure_then_text_program(self):
         self.make_user_with_program(12)
@@ -407,6 +416,78 @@ class MainTest(DbTestCase):
         with mock.patch.object(router, "handle_message", side_effect=RuntimeError("bug")):
             bot.process(20, "x")                # исключение не должно ронять бота
         self.assertEqual(sent[-1][1], router.GENERIC_ERROR_TEXT)
+
+
+class DocsTest(DbTestCase):
+    def read_docx(self, data):
+        import io
+        from docx import Document
+        return Document(io.BytesIO(data))
+
+    def test_build_docx_roundtrip(self):
+        from core import docs
+        data = docs.build_docx("План — День 1", [("День 1", [("Жим лёжа", "82.5 кг", "3×8", "2 мин", "2")])], "Подпись")
+        doc = self.read_docx(data)
+        cells = [c.text for c in doc.tables[0].rows[1].cells]
+        self.assertEqual(cells, ["1", "Жим лёжа", "82.5 кг", "3×8", "2 мин", "2"])
+        self.assertEqual([c.text for c in doc.tables[0].rows[0].cells][1], "Упражнение")
+        self.assertEqual(docs.safe_filename('День 1: "A/B"?'), "День 1 A B")
+        self.assertEqual(docs.safe_filename("///"), "plan")
+
+    def test_report_produces_plan_document(self):
+        self.make_user_with_program()
+        out = []
+        result = {"status": "ok", "day_name": "День 1", "message": "ок", "updates": [{"exercise_name": "Жим лёжа", "new_weight": 82.5}]}
+        with mock.patch.object(llm, "chat_json", return_value=result):
+            coach.process_workout_report(1, "жим 80", NOW, doc_out=out)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["sections"][0][0], "День 2")
+        self.assertIn("82.5 кг", [row[1] for row in out[0]["sections"][0][1]])
+
+    def test_no_document_when_report_rejected(self):
+        self.make_user_with_program()
+        out = []
+        with mock.patch.object(llm, "chat_json", return_value={"status": "incomplete", "message": "?", "updates": []}):
+            coach.process_workout_report(1, "жим", NOW, doc_out=out)
+        self.assertEqual(out, [])
+
+    def test_router_sends_files(self):
+        self.make_user_with_program(30)
+        files, texts = [], []
+        send, send_file = (lambda t, k=None: texts.append(t)), (lambda name, data: files.append((name, data)))
+        result = {"status": "ok", "day_name": "День 1", "message": "ок", "updates": []}
+        with mock.patch.object(llm, "chat_json", return_value=result):
+            router.handle_message(30, "жим 80 3х8", NOW, send, send_file)
+        router.handle_message(30, "/my_program", NOW, send, send_file)
+        self.assertEqual([n for n, _ in files], ["День 2.docx", "Тест.docx"])
+        self.assertTrue(all(d[:2] == b"PK" for _, d in files))  # .docx — это zip-архив
+
+    def test_file_failure_does_not_break_reply(self):
+        self.make_user_with_program(31)
+        texts = []
+        def broken(name, data):
+            raise RuntimeError("VK недоступен")
+        router.handle_message(31, "/my_program", NOW, lambda t, k=None: texts.append(t), broken)
+        self.assertIn("Жим лёжа", texts[0])
+
+    def test_vk_document_upload(self):
+        import main
+        bot = main.Bot.__new__(main.Bot)
+        import threading
+        bot._send_lock = threading.Lock()
+        calls = {}
+        class Upload:
+            def document_message(self, path, title=None, peer_id=None):
+                with open(path, "rb") as f:
+                    calls["upload"] = (f.read(), title, peer_id)
+                return {"type": "doc", "doc": {"owner_id": -5, "id": 77, "access_key": "abc"}}
+        class Messages:
+            def send(self, **kw):
+                calls["send"] = kw
+        bot.upload, bot.vk = Upload(), types.SimpleNamespace(messages=Messages())
+        bot.send_document(42, "План.docx", b"PKdata")
+        self.assertEqual(calls["upload"], (b"PKdata", "План.docx", 42))
+        self.assertEqual(calls["send"]["attachment"], "doc-5_77_abc")
 
 
 class LibraryTest(unittest.TestCase):

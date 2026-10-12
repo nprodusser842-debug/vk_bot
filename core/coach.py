@@ -6,9 +6,9 @@
 import datetime
 import logging
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from core import exercises_db, llm
+from core import docs, exercises_db, llm
 from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message
 from db import database as db
 
@@ -47,12 +47,31 @@ def fmt_weight(w: float, needs_weight: bool = False) -> str:
     return "вес подбери сам" if needs_weight else "свой вес"
 
 
-def fmt_exercise_line(ex: Dict[str, Any], weight: Optional[float] = None) -> str:
+def exercise_cells(ex: Dict[str, Any], weight: Optional[float] = None) -> Tuple[str, str, str, str, str]:
+    """Упражнение как набор ячеек: (название, вес, подходы×повторы, отдых, RIR)."""
     w = ex["target_weight"] if weight is None else weight
     rest = ex.get("rest_seconds") or 90
     rest_txt = f"{rest // 60} мин" if rest >= 120 and rest % 60 == 0 else f"{rest} с"
     rir = 2 if ex.get("rir") is None else ex["rir"]
-    return f"{ex['exercise_name']} | {fmt_weight(w, _needs_weight(ex))} | {ex['sets']}×{ex['reps']} | отдых {rest_txt} | RIR {rir}"
+    return ex["exercise_name"], fmt_weight(w, _needs_weight(ex)), f"{ex['sets']}×{ex['reps']}", rest_txt, str(rir)
+
+
+def fmt_exercise_line(ex: Dict[str, Any], weight: Optional[float] = None) -> str:
+    name, w, sets_reps, rest, rir = exercise_cells(ex, weight)
+    return f"{name} | {w} | {sets_reps} | отдых {rest} | RIR {rir}"
+
+
+DOC_FOOTER = "Для гантелей вес указан на одну гантель. Подробности и отчёты — в чате с тренером."
+
+
+def program_document(prog: Dict[str, Any]) -> Dict[str, Any]:
+    """Данные для Word-файла со всей программой (см. core.docs.build_docx)."""
+    return {
+        "filename": f"{docs.safe_filename(prog['title'], 'Программа')}.docx",
+        "title": prog["title"],
+        "sections": [(d["day_name"], [exercise_cells(ex) for ex in d["exercises"]]) for d in prog["days"]],
+        "footer": DOC_FOOTER,
+    }
 
 
 def format_program_for_view(prog: Optional[Dict[str, Any]]) -> str:
@@ -177,8 +196,25 @@ def _plan_text(title: str, day: Dict[str, Any], weights: Dict[int, float]) -> st
     return f"📋 {title} — {day['day_name']}:\n" + "\n".join(lines)
 
 
-def process_workout_report(user_id: int, text: str, now: datetime.datetime) -> str:
-    """Возвращает текст ответа атлету. now — «сейчас» в часовом поясе бота."""
+def _plan_document(title: str, day: Dict[str, Any], weights: Dict[int, float]) -> Dict[str, Any]:
+    return {
+        "filename": f"{docs.safe_filename(day['day_name'], 'plan')}.docx",
+        "title": f"{title} — {day['day_name']}",
+        "sections": [(day["day_name"], [exercise_cells(ex, weights.get(ex["id"])) for ex in day["exercises"]])],
+        "footer": DOC_FOOTER,
+    }
+
+
+def process_workout_report(
+    user_id: int,
+    text: str,
+    now: datetime.datetime,
+    doc_out: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """
+    Возвращает текст ответа атлету. now — «сейчас» в часовом поясе бота.
+    Если передан список doc_out, в него добавляется описание Word-файла с планом (только при успешном ответе).
+    """
     text = (text or "").strip()
     if not text:
         return "Пришли отчёт текстом: что и с какими весами ты сделал."
@@ -238,7 +274,10 @@ def process_workout_report(user_id: int, text: str, now: datetime.datetime) -> s
     if status == "skipped":
         # Пропуск тренировки: ничего не записываем, цикл дней не сдвигается, веса прежние
         current = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
-        plan = _plan_text("Ближайшая тренировка", _day_by_name(prog, expected), current)
+        upcoming = _day_by_name(prog, expected)
+        plan = _plan_text("Ближайшая тренировка", upcoming, current)
+        if doc_out is not None:
+            doc_out.append(_plan_document("Ближайшая тренировка", upcoming, current))
         return f"{message or 'Принято, пропуск без упрёков. Главное — вернуться в режим.'}\n\n{plan}"
     if status != "ok":
         log.error("Неожиданный status от модели: %r", status)
@@ -273,4 +312,6 @@ def process_workout_report(user_id: int, text: str, now: datetime.datetime) -> s
     )
     if not saved:
         return "Отчёт за сегодня уже принят. Для правок начни сообщение со слова «Исправление:»."
+    if doc_out is not None:
+        doc_out.append(_plan_document("План на следующую тренировку", next_day, weights_final))
     return reply
