@@ -20,6 +20,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -76,6 +77,25 @@ def split_message(text: str, limit: int = VK_MESSAGE_LIMIT) -> list:
     return parts
 
 
+# Коды ошибок VK, при которых стоит повторить отправку без клавиатуры:
+# 912 — «возможности бота» выключены в настройках сообщества, 100 — клавиатура не принята
+KEYBOARD_ERROR_CODES = (912, 100)
+
+
+def parse_incoming(msg) -> Optional[Tuple[int, str]]:
+    """
+    Из сообщения Bots Long Poll достаёт (user_id, текст). Возвращает None для всего, на что бот
+    отвечать не должен: исходящих сообщений, бесед, сообщений от сообществ.
+    """
+    if not isinstance(msg, dict) or msg.get("out"):
+        return None
+    from_id = msg.get("from_id")
+    peer_id = msg.get("peer_id", from_id)
+    if not isinstance(from_id, int) or from_id <= 0 or peer_id != from_id:
+        return None
+    return from_id, msg.get("text") or ""
+
+
 class Bot:
     def __init__(self, token: str):
         self.vk_session = vk_api.VkApi(token=token)
@@ -85,8 +105,25 @@ class Bot:
         self._user_locks = defaultdict(threading.Lock)  # сообщения одного пользователя — строго по очереди
         self._user_locks_guard = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=WORKERS)
+        self._legacy_longpoll = False  # True — слушаем через пользовательский Long Poll (запасной режим)
 
     # ---------- отправка ----------
+
+    def _send_one(self, user_id: int, params: dict) -> bool:
+        """Одна отправка. При отказе VK пишет в лог ПОДРОБНО (раньше ошибка терялась) и возвращает False."""
+        try:
+            with self._send_lock:
+                self.vk.messages.send(**params)
+            return True
+        except vk_api.exceptions.ApiError as exc:
+            code = getattr(exc, "code", None)
+            if params.get("keyboard") and code in KEYBOARD_ERROR_CODES:
+                # Текст важнее кнопок: повторяем без клавиатуры, чтобы пользователь хотя бы получил ответ
+                log.error("VK не принял клавиатуру для %s (код %s: %s) — отправляю без неё", user_id, code, exc)
+                params = {k: v for k, v in params.items() if k != "keyboard"}
+                return self._send_one(user_id, params)
+            log.error("VK не принял сообщение для %s (код %s): %s", user_id, code, exc)
+            return False
 
     def send(self, user_id: int, text: str, keyboard=None) -> None:
         parts = split_message(text)
@@ -94,12 +131,7 @@ class Bot:
             params = {"user_id": user_id, "random_id": get_random_id(), "message": part}
             if keyboard and i == len(parts) - 1:
                 params["keyboard"] = keyboard
-            try:
-                with self._send_lock:
-                    self.vk.messages.send(**params)
-            except vk_api.exceptions.ApiError as exc:
-                # например, пользователь запретил сообщения от сообщества
-                log.warning("VK не принял сообщение для %s: %s", user_id, exc)
+            if not self._send_one(user_id, params):
                 return
 
     def send_document(self, user_id: int, filename: str, data: bytes) -> None:
@@ -147,6 +179,7 @@ class Bot:
     def on_message(self, user_id: int, text: str) -> None:
         # Long Poll может отдавать переводы строк как <br> и HTML-сущности
         text = html.unescape(text.replace("<br>", "\n"))
+        log.info("Входящее сообщение от %s (%d символов)", user_id, len(text))  # без текста: личные данные
         verdict = router.check_rate_limit(user_id)
         if verdict == "drop":
             return
@@ -157,14 +190,61 @@ class Bot:
 
     # ---------- основной цикл ----------
 
+    def _resolve_group_id(self) -> Optional[int]:
+        """ID сообщества: из VK_GROUP_ID или по ключу доступа. None — определить не удалось."""
+        env_id = os.getenv("VK_GROUP_ID", "").strip().lstrip("-")
+        if env_id.isdigit():
+            return int(env_id)
+        try:
+            result = self.vk.groups.getById()
+            groups = result.get("groups", []) if isinstance(result, dict) else result
+            group = groups[0]
+            log.info("Сообщество: «%s» (id %s)", group.get("name", "?"), group["id"])
+            return int(group["id"])
+        except Exception as exc:
+            log.error("Не удалось определить ID сообщества по VK_TOKEN: %s. "
+                      "Проверьте, что VK_TOKEN — ключ СООБЩЕСТВА, или задайте VK_GROUP_ID в .env", exc)
+            return None
+
+    def _listen_bots_longpoll(self, group_id: int) -> None:
+        """Основной режим: Bots Long Poll API сообщества — получает сообщения ото всех пользователей."""
+        from vk_api.bot_longpoll import VkBotEventType, VkBotLongPoll  # импорт здесь: нужен только в этом режиме
+
+        try:
+            longpoll = VkBotLongPoll(self.vk_session, group_id)
+        except vk_api.exceptions.ApiError as exc:
+            log.error(
+                "Bots Long Poll недоступен (%s). Включите его: сообщество → Управление → Работа с API → "
+                "Long Poll API → «Включён», версия API 5.103 или новее, во вкладке «Типы событий» "
+                "отметьте «Входящее сообщение». Пока работаю через запасной режим.", exc)
+            self._legacy_longpoll = True
+            return
+        log.info("Слушаю сообщения через Bots Long Poll (сообщество %s)", group_id)
+        for event in longpoll.listen():
+            if event.type != VkBotEventType.MESSAGE_NEW:
+                continue
+            obj = event.obj
+            incoming = parse_incoming(obj.get("message", obj) if isinstance(obj, dict) else None)
+            if incoming:
+                self.on_message(*incoming)
+
+    def _listen_user_longpoll(self) -> None:
+        """Запасной режим: пользовательский Long Poll (как было раньше)."""
+        log.info("Слушаю сообщения через пользовательский Long Poll (запасной режим)")
+        longpoll = VkLongPoll(self.vk_session)
+        for event in longpoll.listen():
+            if event.type == VkEventType.MESSAGE_NEW and event.to_me and event.from_user:
+                self.on_message(event.user_id, event.text or "")
+
     def run(self) -> None:
         log.info("Бот запущен (часовой пояс: %s, потоков: %s)", TZ.key, WORKERS)
+        group_id = self._resolve_group_id()
         while True:
             try:
-                longpoll = VkLongPoll(self.vk_session)
-                for event in longpoll.listen():
-                    if event.type == VkEventType.MESSAGE_NEW and event.to_me and event.from_user:
-                        self.on_message(event.user_id, event.text or "")
+                if group_id and not self._legacy_longpoll:
+                    self._listen_bots_longpoll(group_id)
+                else:
+                    self._listen_user_longpoll()
             except KeyboardInterrupt:
                 raise
             except Exception:

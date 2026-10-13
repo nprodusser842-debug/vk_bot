@@ -418,6 +418,57 @@ class MainTest(DbTestCase):
         self.assertEqual(sent[-1][1], router.GENERIC_ERROR_TEXT)
 
 
+    def test_parse_incoming_accepts_any_private_user(self):
+        import main
+        # обычные пользователи — не только владелец: отвечаем любому, кто пишет в личку сообществу
+        self.assertEqual(main.parse_incoming({"from_id": 111, "peer_id": 111, "text": "Привет"}), (111, "Привет"))
+        self.assertEqual(main.parse_incoming({"from_id": 222, "peer_id": 222, "text": None}), (222, ""))
+        self.assertEqual(main.parse_incoming({"from_id": 333, "text": "без peer_id"}), (333, "без peer_id"))
+        # а это игнорируем: беседы, сообщения от сообществ, исходящие, мусор
+        self.assertIsNone(main.parse_incoming({"from_id": 111, "peer_id": 2000000001, "text": "в беседе"}))
+        self.assertIsNone(main.parse_incoming({"from_id": -5, "peer_id": -5, "text": "от сообщества"}))
+        self.assertIsNone(main.parse_incoming({"from_id": 111, "peer_id": 111, "out": 1, "text": "наше"}))
+        self.assertIsNone(main.parse_incoming(None))
+
+    def test_send_retries_without_keyboard_and_does_not_hide_errors(self):
+        import main
+        import threading
+
+        class FakeApiError(Exception):
+            def __init__(self, code):
+                super().__init__(f"[{code}] fake")
+                self.code = code
+
+        bot = main.Bot.__new__(main.Bot)
+        bot._send_lock = threading.Lock()
+        calls = []
+
+        class Messages:
+            def send(self, **kw):
+                calls.append(kw)
+                if "keyboard" in kw:
+                    raise FakeApiError(912)
+
+        bot.vk = types.SimpleNamespace(messages=Messages())
+        with mock.patch.object(main.vk_api.exceptions, "ApiError", FakeApiError):
+            bot.send(7, "Привет", keyboard="{}")
+        # клавиатуру VK отклонил (912) — текст всё равно дошёл вторым вызовом
+        self.assertEqual(len(calls), 2)
+        self.assertIn("keyboard", calls[0])
+        self.assertNotIn("keyboard", calls[1])
+
+        # другая ошибка (901 — нет разрешения): не падаем, логируем на уровне ERROR
+        class Denied:
+            def send(self, **kw):
+                raise FakeApiError(901)
+
+        bot.vk = types.SimpleNamespace(messages=Denied())
+        with mock.patch.object(main.vk_api.exceptions, "ApiError", FakeApiError):
+            with self.assertLogs("trainer-bot", level="ERROR") as logs:
+                bot.send(7, "Привет")
+        self.assertIn("901", logs.output[0])
+
+
 class DocsTest(DbTestCase):
     def read_docx(self, data):
         import io
