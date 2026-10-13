@@ -1,0 +1,18 @@
+# Секреты — никогда не загружать в репозиторий
+.env
+credentials.json
+*.key
+
+# Данные и логи бота
+*.db
+*.db-wal
+*.db-shm
+state.json
+bot.log*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/

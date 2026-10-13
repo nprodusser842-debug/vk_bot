@@ -1,123 +1,192 @@
+"""
+VK-бот «AI-тренер»: принимает сообщения пользователей, ведёт анкету, составляет программы
+и пересчитывает рабочие веса по отчётам о тренировках.
+
+Бот публичный: личный VK ID не нужен, любой пользователь, написавший сообществу, получает
+свой профиль и свою программу (всё хранится в базе по его user_id).
+
+Запуск: python main.py   (ключи берутся из файла .env, см. .env.example)
+"""
+
 import datetime
-import io
-import json
+import html
 import logging
+import logging.handlers
 import os
-import re
+import shutil
+import sys
+import tempfile
+import threading
 import time
-from collections import defaultdict, deque
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
-
-import gspread
-import requests
-import vk_api
-from apscheduler.schedulers.background import BackgroundScheduler
-from docx import Document
-from docx.shared import RGBColor
-from openai import OpenAI
-from vk_api.longpoll import VkEventType, VkLongPoll
-from vk_api.utils import get_random_id
-
-# ИМПОРТЫ ИЗ ВАШИХ ПАПОК
-from core import generator
-from core.prompt import SYSTEM_PROMPT
-from db import database as db
-from handlers import onboarding
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("trainer-bot")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# --- НАСТРОЙКИ ---
-VK_TOKEN = os.getenv("VK_TOKEN", "ВАШ_ТОКЕН")
-OPENAI_API_KEY = os.getenv("DEEPSEEK_API_KEY", "ВАШ_КЛЮЧ")
-SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "Дневник тренировок")
-MODEL = "deepseek-chat"
+try:
+    from dotenv import load_dotenv
 
-STATE_FILE = os.path.join(BASE_DIR, "state.json")
-CREDENTIALS_FILE = os.path.join(BASE_DIR, "credentials.json")
-CORRECTION_PREFIX = "исправление:"
-
-MSK = ZoneInfo("Europe/Moscow")
-DAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
-
-client = OpenAI(api_key=OPENAI_API_KEY, base_url="https://api.deepseek.com", timeout=30, max_retries=2)
-vk_session = vk_api.VkApi(token=VK_TOKEN)
-vk = vk_session.get_api()
-
-sheet = None
-history = defaultdict(lambda: deque(maxlen=10))
-history_day = {}
-
-# --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (clean_markdown, send, и т.д. ОСТАВЬТЕ СВОИ) ---
-# [Вставьте сюда ваши функции clean_markdown, send, strip_marker, needs_clarification, 
-# parse_reply, parse_table, create_workout_docx, upload_docx_to_vk, save_to_sheet]
-
-def format_program_for_view(prog):
-    if not prog: return "Программа не найдена."
-    text = f"📄 Программа: {prog['title']}\n"
-    for day in prog['days']:
-        text += f"\n--- {day['day_name']} ---\n"
-        for ex in day['exercises']:
-            text += f"{ex['exercise_name']}: {ex['sets']}x{ex['reps']}, {ex['target_weight']} кг\n"
-    return text
-
-def get_recent_history(user_id):
-    with db.database.get_connection() as conn:
-        logs = conn.execute("SELECT workout_date, user_report, coach_reply FROM workout_logs WHERE user_id = ? ORDER BY workout_date DESC LIMIT 3", (user_id,)).fetchall()
-        return "\n".join([f"Дата: {l['workout_date']}\nОтчет: {l['user_report']}\nПлан: {l['coach_reply']}" for l in logs])
-
-def process_workout_report(user_id, text):
-    # Добавление истории в промпт
-    history_context = get_recent_history(user_id)
-    # ... [Ваша логика работы с OpenAI, используйте history_context в messages] ...
-    
-    # После парсинга таблицы:
-    # for line in parse_table(parsed["table_lines"]):
-    #     db.database.update_exercise_weight(program_id, day_name, line[1], float(line[2]))
-    pass 
-
-def handle(event):
-    user_id = event.user_id
-    text = event.text.strip()
-    user = db.database.get_or_create_user(user_id)
-    
-    # 1. Онбординг
-    if user["fsm_state"] != "ACTIVE":
-        response, keyboard = onboarding.onboarding.handle_onboarding_step(user_id, text, user)
-        
-        if response == onboarding.onboarding.ACTION_GENERATE_PROGRAM:
-            send(user_id, "Генерирую...")
-            prog = generator.generator.generate_program_for_user(user_id)
-            db.database.save_program(user_id, prog["title"], "ai_generated", prog["days"])
-            send(user_id, "Готово!")
-            return
-        
-        elif response == onboarding.onboarding.ACTION_PARSE_CUSTOM_PROGRAM:
-            prog = generator.generator.parse_custom_program(user_id, text)
-            db.database.save_program(user_id, prog["title"], "custom", prog["days"])
-            send(user_id, "Программа импортирована!")
-            return
-            
-        send(user_id, response, attachment=keyboard)
-        return
-
-    # 2. Команды
-    if text.startswith("/"):
-        if text == "/my_program":
-            send(user_id, format_program_for_view(db.database.get_active_program(user_id)))
-        elif text == "/reset":
-            db.database.update_fsm_state(user_id, 'NEW', {})
-            send(user_id, "Сброс. Напиши 'Привет'.")
-        return
-
-    # 3. Отчет
-    process_workout_report(user_id, text)
-
-def main():
-    # ... [Ваша функция main] ...
+    load_dotenv(os.path.join(BASE_DIR, ".env"))
+except ImportError:  # python-dotenv не обязателен: переменные можно задать в системе
     pass
+
+import vk_api
+from vk_api.longpoll import VkEventType, VkLongPoll
+from vk_api.utils import get_random_id
+
+from db import database as db
+from handlers import router
+
+log = logging.getLogger("trainer-bot")
+
+VK_MESSAGE_LIMIT = 4000  # у VK лимит 4096 символов на сообщение
+WORKERS = int(os.getenv("BOT_WORKERS", "4"))
+TZ = ZoneInfo(os.getenv("BOT_TIMEZONE", "Europe/Moscow"))
+
+
+def setup_logging() -> None:
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+    file_handler = logging.handlers.RotatingFileHandler(
+        os.path.join(BASE_DIR, "bot.log"), maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+    )
+    file_handler.setFormatter(fmt)
+    root.addHandler(console)
+    root.addHandler(file_handler)
+    # Не пишем в лог тексты запросов к API: там личные данные пользователей
+    for noisy in ("httpx", "httpcore", "openai", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def split_message(text: str, limit: int = VK_MESSAGE_LIMIT) -> list:
+    """Режет длинный текст на части по границам строк, чтобы уложиться в лимит VK."""
+    text = text.strip() or "…"
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(text[:cut].rstrip())
+        text = text[cut:].lstrip("\n")
+    parts.append(text)
+    return parts
+
+
+class Bot:
+    def __init__(self, token: str):
+        self.vk_session = vk_api.VkApi(token=token)
+        self.vk = self.vk_session.get_api()
+        self.upload = vk_api.VkUpload(self.vk_session)
+        self._send_lock = threading.Lock()          # vk_api не потокобезопасен
+        self._user_locks = defaultdict(threading.Lock)  # сообщения одного пользователя — строго по очереди
+        self._user_locks_guard = threading.Lock()
+        self.executor = ThreadPoolExecutor(max_workers=WORKERS)
+
+    # ---------- отправка ----------
+
+    def send(self, user_id: int, text: str, keyboard=None) -> None:
+        parts = split_message(text)
+        for i, part in enumerate(parts):
+            params = {"user_id": user_id, "random_id": get_random_id(), "message": part}
+            if keyboard and i == len(parts) - 1:
+                params["keyboard"] = keyboard
+            try:
+                with self._send_lock:
+                    self.vk.messages.send(**params)
+            except vk_api.exceptions.ApiError as exc:
+                # например, пользователь запретил сообщения от сообщества
+                log.warning("VK не принял сообщение для %s: %s", user_id, exc)
+                return
+
+    def send_document(self, user_id: int, filename: str, data: bytes) -> None:
+        """Загружает .docx в VK и отправляет пользователю. Для токена сообщества нужно право «Документы»."""
+        tmp_dir = tempfile.mkdtemp(prefix="vkbot_")
+        try:
+            path = os.path.join(tmp_dir, "plan.docx")  # ASCII-имя на диске; красивое название уходит в title
+            with open(path, "wb") as f:
+                f.write(data)
+            with self._send_lock:
+                saved = self.upload.document_message(path, title=filename, peer_id=user_id)
+                if isinstance(saved, list):
+                    saved = saved[0]
+                doc = saved.get("doc", saved)
+                attachment = f"doc{doc['owner_id']}_{doc['id']}"
+                if doc.get("access_key"):
+                    attachment += f"_{doc['access_key']}"
+                self.vk.messages.send(
+                    user_id=user_id, random_id=get_random_id(), message="📎 План в Word", attachment=attachment
+                )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # ---------- обработка ----------
+
+    def _user_lock(self, user_id: int) -> threading.Lock:
+        with self._user_locks_guard:
+            return self._user_locks[user_id]
+
+    def process(self, user_id: int, text: str) -> None:
+        with self._user_lock(user_id):
+            try:
+                router.handle_message(
+                    user_id, text, datetime.datetime.now(TZ),
+                    lambda msg, keyboard=None: self.send(user_id, msg, keyboard),
+                    lambda filename, data: self.send_document(user_id, filename, data),
+                )
+            except Exception:
+                log.exception("Ошибка при обработке сообщения пользователя %s", user_id)
+                try:
+                    self.send(user_id, router.GENERIC_ERROR_TEXT)
+                except Exception:
+                    log.exception("Не удалось отправить сообщение об ошибке пользователю %s", user_id)
+
+    def on_message(self, user_id: int, text: str) -> None:
+        # Long Poll может отдавать переводы строк как <br> и HTML-сущности
+        text = html.unescape(text.replace("<br>", "\n"))
+        verdict = router.check_rate_limit(user_id)
+        if verdict == "drop":
+            return
+        if verdict == "warn":
+            self.send(user_id, "Слишком много сообщений подряд. Подожди минуту и продолжим.")
+            return
+        self.executor.submit(self.process, user_id, text)
+
+    # ---------- основной цикл ----------
+
+    def run(self) -> None:
+        log.info("Бот запущен (часовой пояс: %s, потоков: %s)", TZ.key, WORKERS)
+        while True:
+            try:
+                longpoll = VkLongPoll(self.vk_session)
+                for event in longpoll.listen():
+                    if event.type == VkEventType.MESSAGE_NEW and event.to_me and event.from_user:
+                        self.on_message(event.user_id, event.text or "")
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                log.exception("Соединение с VK прервано, переподключаюсь через 5 секунд")
+                time.sleep(5)
+
+
+def main() -> None:
+    setup_logging()
+
+    vk_token = os.getenv("VK_TOKEN", "").strip()
+    if not vk_token:
+        sys.exit("Не задан VK_TOKEN. Скопируйте .env.example в .env и впишите ключи.")
+    if not os.getenv("DEEPSEEK_API_KEY", "").strip():
+        sys.exit("Не задан DEEPSEEK_API_KEY. Скопируйте .env.example в .env и впишите ключи.")
+
+    db.init_db()
+    try:
+        Bot(vk_token).run()
+    except KeyboardInterrupt:
+        log.info("Бот остановлен")
+
 
 if __name__ == "__main__":
     main()

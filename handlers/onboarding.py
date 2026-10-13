@@ -60,6 +60,16 @@ GOAL_KEYWORDS = [
     ("офп", "recomp"),
 ]
 
+# Опыт тренировок: порядок важен (новичок проверяется первым — при сомнении выбираем более безопасный вариант)
+EXPERIENCE_KEYWORDS = [
+    ("новичок", "beginner"),
+    ("начина", "beginner"),
+    ("никогда", "beginner"),
+    ("средн", "intermediate"),
+    ("опытн", "advanced"),
+    ("продвин", "advanced"),
+]
+
 MAX_FREE_TEXT = 500
 MIN_PROGRAM_LEN = 20
 
@@ -75,8 +85,7 @@ def _norm(text: str) -> str:
 
 def _save(user_id: int, state: str, draft: dict) -> None:
     """
-    Всегда передаём в БД ПОЛНЫЙ черновик. Так результат не зависит от того,
-    делает update_fsm_state merge или полную замену draft.
+    Всегда передаём в БД ПОЛНЫЙ черновик (update_fsm_state дописывает его поверх старого).
     """
     db.update_fsm_state(user_id, state, draft)
 
@@ -100,6 +109,13 @@ def get_step_keyboard(state: str, draft: dict) -> Optional[str]:
             [("Сила (пауэрлифтинг)", VkKeyboardColor.PRIMARY)],
             [("Сброс веса / Рельеф", VkKeyboardColor.PRIMARY)],
             [("Поддержание формы / ОФП", VkKeyboardColor.SECONDARY)],
+        ])
+
+    if state == "STEP_EXPERIENCE":
+        return build_keyboard([
+            [("Новичок (до 6 месяцев)", VkKeyboardColor.PRIMARY)],
+            [("Средний (от 6 месяцев до 2 лет)", VkKeyboardColor.PRIMARY)],
+            [("Опытный (больше 2 лет)", VkKeyboardColor.PRIMARY)],
         ])
 
     if state == "STEP_INJURIES":
@@ -133,6 +149,7 @@ REPROMPTS = {
         "Не смог разобрать параметры. Напиши пол, возраст, рост и вес с единицами, например:\n"
         "«Мужской, 27 лет, 182 см, 84 кг»"
     ),
+    "STEP_EXPERIENCE": "Выбери свой опыт тренировок кнопкой ниже 👇",
     "STEP_INJURIES": "Нажми на кнопку сустава, «Все суставы здоровы ✅» или «Готово (продолжить) ➡️».",
     "STEP_OTHER_SPORTS": "Напиши текстом, какие ещё нагрузки у тебя есть, или «Нет».",
     "STEP_SUPPLEMENTS": "Напиши текстом, что принимаешь, или «Нет».",
@@ -163,6 +180,14 @@ def parse_goal(text: str) -> Optional[str]:
     for key, goal in GOAL_KEYWORDS:
         if key in low:
             return goal
+    return None
+
+
+def parse_experience(text: str) -> Optional[str]:
+    low = _norm(text)
+    for key, level in EXPERIENCE_KEYWORDS:
+        if key in low:
+            return level
     return None
 
 
@@ -225,9 +250,10 @@ def parse_equipment(text: str) -> Optional[set]:
     """
     low = _norm(text)
 
+    # «Все, кроме 7, 9» (и «кроме 7, 9» без слова «все» — тоже значит «всё, кроме»)
     if "кроме" in low:
         before, after = low.split("кроме", 1)
-        if re.search(r"\bвсе\b", before):
+        if not re.search(r"\d", before):
             return ALL_EQUIPMENT_TAGS - _numbers_to_tags(after)
 
     if re.search(r"\bвсе\b", low) and not re.search(r"\d", low):
@@ -293,10 +319,24 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
 
         draft.update(stats)
         draft["raw_stats"] = clean_text[:MAX_FREE_TEXT]
+        _save(user_id, "STEP_EXPERIENCE", draft)
+        msg = (
+            f"Зафиксировал: {stats['age']} лет, рост {stats['height']:g} см, вес {stats['weight']:g} кг.\n\n"
+            "🏋️ Какой у тебя опыт силовых тренировок? От этого зависит, какую программу и нагрузку я составлю."
+        )
+        return msg, get_step_keyboard("STEP_EXPERIENCE", draft)
+
+    # ---------------- 3.1. ОПЫТ ТРЕНИРОВОК ----------------
+    if state == "STEP_EXPERIENCE":
+        level = parse_experience(clean_text)
+        if level is None:
+            return _reprompt(state, draft)
+
+        draft["training_exp"] = level
         draft["injuries"] = []
         _save(user_id, "STEP_INJURIES", draft)
         msg = (
-            f"Зафиксировал: {stats['age']} лет, рост {stats['height']:g} см, вес {stats['weight']:g} кг.\n\n"
+            "Принял!\n\n"
             "⚠️ Теперь важнейший вопрос о здоровье суставов и позвоночника:\n"
             "Есть ли старые травмы или боли в суставах?\n"
             "Нажимай на кнопки суставов, которые беспокоят, или нажми «Все суставы здоровы ✅».\n"
