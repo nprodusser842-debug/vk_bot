@@ -70,8 +70,21 @@ EXPERIENCE_KEYWORDS = [
     ("продвин", "advanced"),
 ]
 
+SPLIT_LABELS = {
+    "full_body": "Фулбоди (все группы мышц за тренировку)",
+    "upper_lower": "Верх/Низ",
+    "ppl": "Push/Pull/Legs (жим/тяга/ноги)",
+    "bro_split": "Классический сплит по группам мышц",
+}
+
+FREQUENCY_WORDS = {
+    "один": 1, "одна": 1, "два": 2, "две": 2, "три": 3, "четыре": 4,
+    "пять": 5, "шесть": 6, "семь": 7,
+}
+
 MAX_FREE_TEXT = 500
 MIN_PROGRAM_LEN = 20
+MIN_BASE_LIFTS_LEN = 2
 
 
 # ======================================================================
@@ -133,6 +146,29 @@ def get_step_keyboard(state: str, draft: dict) -> Optional[str]:
             [("Уличная площадка / Турники 🌳", VkKeyboardColor.SECONDARY)],
         ])
 
+    if state == "STEP_FREQUENCY":
+        return build_keyboard([
+            [("2 дня в неделю", VkKeyboardColor.SECONDARY), ("3 дня в неделю", VkKeyboardColor.PRIMARY)],
+            [("4 дня в неделю", VkKeyboardColor.PRIMARY), ("5 дней в неделю", VkKeyboardColor.PRIMARY)],
+            [("6 дней в неделю", VkKeyboardColor.SECONDARY)],
+        ])
+
+    if state == "STEP_SESSION_DURATION":
+        return build_keyboard([
+            [("30-45 минут", VkKeyboardColor.PRIMARY)],
+            [("45-60 минут", VkKeyboardColor.PRIMARY)],
+            [("60-90 минут", VkKeyboardColor.PRIMARY)],
+            [("90+ минут", VkKeyboardColor.SECONDARY)],
+        ])
+
+    if state == "STEP_SPLIT":
+        return build_keyboard([
+            [(SPLIT_LABELS["full_body"], VkKeyboardColor.PRIMARY)],
+            [(SPLIT_LABELS["upper_lower"], VkKeyboardColor.PRIMARY)],
+            [(SPLIT_LABELS["ppl"], VkKeyboardColor.PRIMARY)],
+            [(SPLIT_LABELS["bro_split"], VkKeyboardColor.SECONDARY)],
+        ])
+
     if state == "STEP_PROGRAM_CHOICE":
         return build_keyboard([
             [("У меня есть своя программа 📋", VkKeyboardColor.PRIMARY)],
@@ -140,6 +176,21 @@ def get_step_keyboard(state: str, draft: dict) -> Optional[str]:
         ])
 
     return None
+
+
+INJURIES_PROMPT = (
+    "⚠️ Теперь важнейший вопрос о здоровье суставов и позвоночника:\n"
+    "Есть ли старые травмы или боли в суставах?\n"
+    "Нажимай на кнопки суставов, которые беспокоят, или нажми «Все суставы здоровы ✅».\n"
+    "Если есть острая боль или диагноз — сначала лучше обратиться к врачу."
+)
+
+PROGRAM_CHOICE_PROMPT = (
+    "Финальный шаг: как мы поступим с программой тренировок?\n\n"
+    "1️⃣ «У меня есть своя программа 📋» — ты пришлешь свои упражнения, подходы и веса, "
+    "а я начну вести тебя по ним и планировать веса.\n"
+    "2️⃣ «Составить мне с нуля 🤖» — я подберу безопасный сплит под твои цели и инвентарь."
+)
 
 
 # Подсказки при непонятном вводе: что именно ждём на текущем шаге
@@ -150,6 +201,10 @@ REPROMPTS = {
         "«Мужской, 27 лет, 182 см, 84 кг»"
     ),
     "STEP_EXPERIENCE": "Выбери свой опыт тренировок кнопкой ниже 👇",
+    "STEP_BASE_LIFTS": (
+        "Не получилось разобрать. Напиши рабочие веса (в кг) для жима лёжа, приседа, становой тяги "
+        "и/или сколько раз ты подтягиваешься, одним сообщением. Если не знаешь — напиши «Не знаю»."
+    ),
     "STEP_INJURIES": "Нажми на кнопку сустава, «Все суставы здоровы ✅» или «Готово (продолжить) ➡️».",
     "STEP_OTHER_SPORTS": "Напиши текстом, какие ещё нагрузки у тебя есть, или «Нет».",
     "STEP_SUPPLEMENTS": "Напиши текстом, что принимаешь, или «Нет».",
@@ -158,6 +213,11 @@ REPROMPTS = {
         "Не нашёл в сообщении номеров из списка. Пришли номера через пробел или запятую "
         "(можно диапазоном: 1-5), «Все», «Все, кроме 7, 9» или «Нет», если инвентаря нет."
     ),
+    "STEP_FREQUENCY": "Сколько дней в неделю готов тренироваться? Напиши число от 1 до 7 или выбери кнопкой.",
+    "STEP_SESSION_DURATION": (
+        "Не разобрал длительность. Укажи время одной тренировки в минутах (например, 60) или выбери кнопкой."
+    ),
+    "STEP_SPLIT": "Выбери желаемый формат сплита кнопкой ниже 👇",
     "STEP_PROGRAM_CHOICE": "Выбери вариант кнопкой ниже 👇",
     "WAIT_CUSTOM_PROGRAM": (
         "Сообщение слишком короткое для программы. Пришли упражнения, подходы и веса "
@@ -241,6 +301,80 @@ def _numbers_to_tags(s: str) -> set:
         if n in EQUIPMENT_CATALOG:
             tags.add(EQUIPMENT_CATALOG[n][1])
     return tags
+
+
+BASE_LIFT_PATTERNS = [
+    ("overhead_press", r"(?:жим\s+стоя|армейск\w*\s+жим\w*|жим\s+над\s+головой)\D{0,10}(\d+(?:[.,]\d+)?)"),
+    ("bench_press", r"жим(?!\s*(?:стоя|над|ногами))\w*(?:\s+(?:лёжа|лежа|штанги))?\D{0,10}(\d+(?:[.,]\d+)?)"),
+    ("squat", r"присед\w*\D{0,10}(\d+(?:[.,]\d+)?)"),
+    ("deadlift", r"станов\w*\D{0,10}(\d+(?:[.,]\d+)?)"),
+    ("pullups", r"подтяг\w*\D{0,10}(\d+(?:[.,]\d+)?)"),
+]
+
+BASE_LIFT_LABELS = {
+    "bench_press": "жим лёжа",
+    "squat": "присед",
+    "deadlift": "становая тяга",
+    "overhead_press": "жим стоя",
+    "pullups": "подтягивания (повторы)",
+}
+
+
+def parse_base_lifts(text: str) -> dict:
+    """Лучшая попытка вытащить числа базовых упражнений из свободного текста. Может вернуть {}."""
+    low = _norm(text)
+    result: dict = {}
+    for key, pattern in BASE_LIFT_PATTERNS:
+        m = re.search(pattern, low)
+        if m:
+            try:
+                result[key] = float(m.group(1).replace(",", "."))
+            except ValueError:
+                continue
+    return result
+
+
+def is_base_lifts_skip(text: str) -> bool:
+    low = _norm(text)
+    return bool(re.fullmatch(r"(?:не знаю|нет данных|не помню|нет|skip|пропустить)[.!\s]*", low))
+
+
+def parse_frequency(text: str) -> Optional[int]:
+    low = _norm(text)
+    m = re.search(r"\b([1-7])\b", low)
+    if m:
+        return int(m.group(1))
+    for word, n in FREQUENCY_WORDS.items():
+        if word in low:
+            return n
+    return None
+
+
+def parse_duration(text: str) -> Optional[int]:
+    low = _norm(text).replace(",", ".")
+    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", low)]
+    if not nums:
+        return None
+    if re.search(r"час", low):
+        nums = [n * 60 for n in nums]
+    minutes = (nums[0] + nums[1]) / 2 if len(nums) >= 2 else nums[0]
+    minutes = int(round(minutes))
+    if not (15 <= minutes <= 240):
+        return None
+    return minutes
+
+
+def parse_split(text: str) -> Optional[str]:
+    low = _norm(text)
+    if "фулбод" in low or "фулл боди" in low or "full body" in low:
+        return "full_body"
+    if "ppl" in low or re.search(r"push.*pull.*legs", low) or re.search(r"пуш.{0,3}пул", low):
+        return "ppl"
+    if ("верх" in low and "низ" in low) or ("upper" in low and "lower" in low):
+        return "upper_lower"
+    if "бро" in low or "сплит по групп" in low or "по мышечн" in low or "класс" in low:
+        return "bro_split"
+    return None
 
 
 def parse_equipment(text: str) -> Optional[set]:
@@ -334,14 +468,38 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
 
         draft["training_exp"] = level
         draft["injuries"] = []
-        _save(user_id, "STEP_INJURIES", draft)
+
+        if level == "beginner":
+            _save(user_id, "STEP_INJURIES", draft)
+            msg = f"Принял!\n\n{INJURIES_PROMPT}"
+            return msg, get_step_keyboard("STEP_INJURIES", draft)
+
+        _save(user_id, "STEP_BASE_LIFTS", draft)
         msg = (
             "Принял!\n\n"
-            "⚠️ Теперь важнейший вопрос о здоровье суставов и позвоночника:\n"
-            "Есть ли старые травмы или боли в суставах?\n"
-            "Нажимай на кнопки суставов, которые беспокоят, или нажми «Все суставы здоровы ✅».\n"
-            "Если есть острая боль или диагноз — сначала лучше обратиться к врачу."
+            "💪 Раз у тебя уже есть опыт — укажи ТЕКУЩИЕ рабочие веса (в кг) одним сообщением, "
+            "чтобы я считал программу под твою реальную силу, а не писал «подбери вес сам»:\n"
+            "жим лёжа, присед, становая тяга, жим стоя (если делаешь) и сколько раз ты подтягиваешься.\n\n"
+            "Пример: «Жим 80, присед 100, становая 120, подтягивания 10».\n"
+            "Если какого-то движения нет в опыте — просто не указывай его. Если совсем не знаешь веса — напиши «Не знаю»."
         )
+        return msg, None
+
+    # ---------------- 3.2. БАЗОВЫЕ ПОКАЗАТЕЛИ (для не новичков) ----------------
+    if state == "STEP_BASE_LIFTS":
+        if len(clean_text) < MIN_BASE_LIFTS_LEN:
+            return _reprompt(state, draft)
+
+        if is_base_lifts_skip(clean_text):
+            draft["base_lifts"] = {}
+            draft["raw_base_lifts"] = "Атлет не знает текущие рабочие веса"
+        else:
+            lifts = parse_base_lifts(clean_text)
+            draft["base_lifts"] = lifts
+            draft["raw_base_lifts"] = clean_text[:MAX_FREE_TEXT]
+
+        _save(user_id, "STEP_INJURIES", draft)
+        msg = f"Рабочие веса записал!\n\n{INJURIES_PROMPT}"
         return msg, get_step_keyboard("STEP_INJURIES", draft)
 
     # ---------------- 4. ТРАВМЫ И СУСТАВЫ ----------------
@@ -462,15 +620,57 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
 
         # Собственный вес доступен всегда; порядок детерминирован
         draft["equipment"] = ["bodyweight"] + sorted(tags)
-        _save(user_id, "STEP_PROGRAM_CHOICE", draft)
+        _save(user_id, "STEP_FREQUENCY", draft)
 
         msg = (
             f"✅ Инвентарь сохранен (позиций из списка: {len(tags)}).\n\n"
-            "Финальный шаг: как мы поступим с программой тренировок?\n\n"
-            "1️⃣ «У меня есть своя программа 📋» — ты пришлешь свои упражнения, подходы и веса, "
-            "а я начну вести тебя по ним и планировать веса.\n"
-            "2️⃣ «Составить мне с нуля 🤖» — я подберу безопасный сплит под твои цели и инвентарь."
+            "📅 Сколько дней в неделю ты готов и реально можешь тренироваться?"
         )
+        return msg, get_step_keyboard("STEP_FREQUENCY", draft)
+
+    # ---------------- 8.1. ЧАСТОТА ТРЕНИРОВОК ----------------
+    if state == "STEP_FREQUENCY":
+        freq = parse_frequency(clean_text)
+        if freq is None:
+            return _reprompt(state, draft)
+
+        draft["days_per_week"] = freq
+        _save(user_id, "STEP_SESSION_DURATION", draft)
+        msg = (
+            f"Принял: {freq} дн./нед.\n\n"
+            "⏱ Сколько времени готов уделять ОДНОЙ тренировке? Укажи в минутах (например, 60) "
+            "или выбери вариант кнопкой."
+        )
+        return msg, get_step_keyboard("STEP_SESSION_DURATION", draft)
+
+    # ---------------- 8.2. ДЛИТЕЛЬНОСТЬ ТРЕНИРОВКИ ----------------
+    if state == "STEP_SESSION_DURATION":
+        minutes = parse_duration(clean_text)
+        if minutes is None:
+            return _reprompt(state, draft)
+
+        draft["session_minutes"] = minutes
+        if draft.get("training_exp") == "advanced":
+            _save(user_id, "STEP_SPLIT", draft)
+            msg = (
+                f"Принял: ~{minutes} мин. на тренировку.\n\n"
+                "🧩 У тебя богатый опыт — выбери желаемый формат сплита:"
+            )
+            return msg, get_step_keyboard("STEP_SPLIT", draft)
+
+        _save(user_id, "STEP_PROGRAM_CHOICE", draft)
+        msg = f"Принял: ~{minutes} мин. на тренировку.\n\n{PROGRAM_CHOICE_PROMPT}"
+        return msg, get_step_keyboard("STEP_PROGRAM_CHOICE", draft)
+
+    # ---------------- 8.3. ЖЕЛАЕМЫЙ СПЛИТ (только опытные) ----------------
+    if state == "STEP_SPLIT":
+        split = parse_split(clean_text)
+        if split is None:
+            return _reprompt(state, draft)
+
+        draft["split_preference"] = split
+        _save(user_id, "STEP_PROGRAM_CHOICE", draft)
+        msg = f"Записал формат сплита: {SPLIT_LABELS[split]}.\n\n{PROGRAM_CHOICE_PROMPT}"
         return msg, get_step_keyboard("STEP_PROGRAM_CHOICE", draft)
 
     # ---------------- 9. ВЫБОР: СВОЯ ПРОГРАММА ИЛИ AI-ГЕНЕРАЦИЯ ----------------

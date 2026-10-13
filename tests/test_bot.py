@@ -130,8 +130,43 @@ class ParsersTest(unittest.TestCase):
         self.assertIsNone(onboarding.parse_experience("не знаю"))
 
     def test_all_keyboards_build(self):
-        for state in ("STEP_GOAL", "STEP_EXPERIENCE", "STEP_INJURIES", "STEP_LOCATION", "STEP_PROGRAM_CHOICE"):
+        for state in (
+            "STEP_GOAL", "STEP_EXPERIENCE", "STEP_INJURIES", "STEP_LOCATION",
+            "STEP_FREQUENCY", "STEP_SESSION_DURATION", "STEP_SPLIT", "STEP_PROGRAM_CHOICE",
+        ):
             self.assertTrue(onboarding.get_step_keyboard(state, {}))
+
+    def test_frequency(self):
+        self.assertEqual(onboarding.parse_frequency("3 дня в неделю"), 3)
+        self.assertEqual(onboarding.parse_frequency("пять раз в неделю"), 5)
+        self.assertIsNone(onboarding.parse_frequency("не знаю"))
+
+    def test_duration(self):
+        self.assertEqual(onboarding.parse_duration("60"), 60)
+        self.assertEqual(onboarding.parse_duration("45-60 минут"), 52)
+        self.assertEqual(onboarding.parse_duration("1.5 часа"), 90)
+        self.assertIsNone(onboarding.parse_duration("не знаю"))
+        self.assertIsNone(onboarding.parse_duration("5"))  # меньше 15 минут — нереалистично
+
+    def test_split(self):
+        self.assertEqual(onboarding.parse_split("Фулбоди (все группы мышц за тренировку)"), "full_body")
+        self.assertEqual(onboarding.parse_split("Push/Pull/Legs (жим/тяга/ноги)"), "ppl")
+        self.assertEqual(onboarding.parse_split("Верх/Низ"), "upper_lower")
+        self.assertEqual(onboarding.parse_split("Классический сплит по группам мышц"), "bro_split")
+        self.assertIsNone(onboarding.parse_split("не знаю"))
+
+    def test_base_lifts(self):
+        lifts = onboarding.parse_base_lifts("Жим 80, присед 100, становая 120, подтягивания 10")
+        self.assertEqual(lifts["bench_press"], 80.0)
+        self.assertEqual(lifts["squat"], 100.0)
+        self.assertEqual(lifts["deadlift"], 120.0)
+        self.assertEqual(lifts["pullups"], 10.0)
+        self.assertNotIn("overhead_press", lifts)
+        overhead = onboarding.parse_base_lifts("Жим стоя 50, жим лежа 80")
+        self.assertEqual(overhead["overhead_press"], 50.0)
+        self.assertEqual(overhead["bench_press"], 80.0)
+        self.assertTrue(onboarding.is_base_lifts_skip("Не знаю"))
+        self.assertFalse(onboarding.is_base_lifts_skip("Жим 80"))
 
 
 class NormalizeProgramTest(unittest.TestCase):
@@ -312,24 +347,35 @@ class RouterTest(DbTestCase):
 
     def test_full_onboarding_to_generated_program(self):
         sent = self.run_flow(10, [
-            "Привет", "Набор массы (гипертрофия)", "Мужской, 27 лет, 182 см, 84 кг", "Опытный (больше 2 лет)", "Все суставы здоровы ✅",
-            "Нет", "Нет", "Тренажерный зал 🏋️", "Все", "Составить мне с нуля 🤖",
+            "Привет", "Набор массы (гипертрофия)", "Мужской, 27 лет, 182 см, 84 кг", "Опытный (больше 2 лет)",
+            "Жим 80, присед 100, становая 120, подтягивания 10",
+            "Все суставы здоровы ✅",
+            "Нет", "Нет", "Тренажерный зал 🏋️", "Все",
+            "5 дней в неделю", "60-90 минут", "Push/Pull/Legs",
+            "Составить мне с нуля 🤖",
         ])
         self.assertTrue(any("Программа готова" in m for m in sent))
         self.assertEqual(db.get_or_create_user(10)["fsm_state"], "ACTIVE")
         self.assertEqual(db.get_active_program(10)["source_type"], "ai_generated")
         self.assertIn("barbell", db.get_user_equipment(10))
-        self.assertEqual(db.get_user_profile(10)["training_exp"], "advanced")
+        profile = db.get_user_profile(10)
+        self.assertEqual(profile["training_exp"], "advanced")
+        self.assertEqual(profile["days_per_week"], 5)
+        self.assertEqual(profile["split_preference"], "ppl")
+        self.assertEqual(profile["base_lifts"]["bench_press"], 80.0)
 
     def test_custom_program_import(self):
         sent = self.run_flow(11, [
             "Привет", "Сила (пауэрлифтинг)", "27 лет 182 см 84 кг", "Новичок (до 6 месяцев)", "Все суставы здоровы ✅", "Нет", "Нет",
-            "Дома 🏠", "Нет", "У меня есть своя программа 📋",
+            "Дома 🏠", "Нет", "3 дня в неделю", "45-60 минут", "У меня есть своя программа 📋",
             "День 1:\n- Жим штанги лёжа: 3х8 (80 кг)\n- Присед: 3х8 (90 кг)",
         ])
         self.assertTrue(any("Программа импортирована" in m for m in sent))
         self.assertEqual(db.get_active_program(11)["source_type"], "custom")
-        self.assertEqual(db.get_user_profile(11)["training_exp"], "beginner")
+        profile = db.get_user_profile(11)
+        self.assertEqual(profile["training_exp"], "beginner")
+        self.assertEqual(profile["days_per_week"], 3)
+        self.assertEqual(profile["session_minutes"], 52)
 
     def test_generation_failure_then_text_program(self):
         self.make_user_with_program(12)
@@ -525,6 +571,34 @@ class DocsTest(DbTestCase):
             raise RuntimeError("VK недоступен")
         router.handle_message(31, "/my_program", NOW, lambda t, k=None: texts.append(t), broken)
         self.assertIn("Жим лёжа", texts[0])
+
+    def test_generate_without_file_support_sends_full_text(self):
+        """Без send_file программа не должна теряться — целиком уходит текстом (пункт про Word-файл)."""
+        db.get_or_create_user(32)
+        db.finish_onboarding(32, {"goal": "hypertrophy", "age": 25, "height": 180, "weight": 80, "sex": "male"}, ["bodyweight"])
+        texts = []
+        result = {"title": "AI", "days": PROGRAM["days"]}
+        with mock.patch.object(llm, "chat_json", return_value=result):
+            router.handle_message(32, "/generate", NOW, lambda t, k=None: texts.append(t), None)
+        self.assertTrue(any("Программа готова" in t for t in texts))
+        self.assertFalse(any("Жим лёжа" in t for t in texts[:1]))  # короткое подтверждение без таблицы
+        self.assertTrue(any("Жим лёжа" in t for t in texts))  # но полный текст программы всё же пришёл (fallback)
+
+    def test_generate_with_file_support_keeps_message_short(self):
+        """С send_file сообщение короткое — сама программа уходит только файлом."""
+        db.get_or_create_user(33)
+        db.finish_onboarding(33, {"goal": "hypertrophy", "age": 25, "height": 180, "weight": 80, "sex": "male"}, ["bodyweight"])
+        texts, files = [], []
+        result = {"title": "AI", "days": PROGRAM["days"]}
+        with mock.patch.object(llm, "chat_json", return_value=result):
+            router.handle_message(
+                33, "/generate", NOW,
+                lambda t, k=None: texts.append(t),
+                lambda name, data: files.append((name, data)),
+            )
+        self.assertTrue(any("Программа готова" in t for t in texts))
+        self.assertFalse(any("Жим лёжа" in t for t in texts))  # текст программы в чат не прописываем
+        self.assertEqual(len(files), 1)
 
     def test_vk_document_upload(self):
         import main

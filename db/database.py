@@ -92,6 +92,11 @@ def init_db():
             other_sports TEXT,                     -- Описание других нагрузок (бег, борьба, физический труд)
             supplements TEXT,                      -- Креатин, протеин, фарма и т.д.
             location_type TEXT,                    -- 'gym', 'home', 'street'
+            days_per_week INTEGER,                 -- Сколько дней в неделю готов тренироваться (1-7)
+            session_minutes INTEGER,               -- Желаемая длительность одной тренировки, минут
+            split_preference TEXT,                 -- 'full_body' | 'upper_lower' | 'ppl' | 'bro_split' | NULL
+            base_lifts TEXT DEFAULT '{}',          -- JSON с известными рабочими весами/повторами ключевых движений
+            base_lifts_text TEXT,                  -- Как атлет описал свои показатели своими словами
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
         );
@@ -159,6 +164,11 @@ def init_db():
 
         # --- Миграция старых баз: добавляем недостающие колонки ---
         _ensure_column(cursor, "profiles", "sex", "TEXT")
+        _ensure_column(cursor, "profiles", "days_per_week", "INTEGER")
+        _ensure_column(cursor, "profiles", "session_minutes", "INTEGER")
+        _ensure_column(cursor, "profiles", "split_preference", "TEXT")
+        _ensure_column(cursor, "profiles", "base_lifts", "TEXT DEFAULT '{}'")
+        _ensure_column(cursor, "profiles", "base_lifts_text", "TEXT")
         _ensure_column(cursor, "workout_logs", "program_id", "INTEGER")
         _ensure_column(cursor, "workout_logs", "weights_before", "TEXT DEFAULT '{}'")
 
@@ -242,6 +252,7 @@ def reset_fsm(user_id: int) -> None:
 def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags: Iterable[str]):
     """Завершает онбординг, сохраняя профиль, инвентарь и переключая пользователя в активный режим."""
     injuries_json = json.dumps(profile_data.get("injuries") or [], ensure_ascii=False)
+    base_lifts_json = json.dumps(profile_data.get("base_lifts") or {}, ensure_ascii=False)
     tags = sorted({t.strip() for t in equipment_tags if t and t.strip()})  # без дублей и пустых
 
     with get_connection() as conn:
@@ -257,8 +268,9 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
         conn.execute("""
             INSERT INTO profiles
             (user_id, goal, height, weight, age, sex, training_exp, injuries, allow_axial,
-             other_sports, supplements, location_type)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             other_sports, supplements, location_type, days_per_week, session_minutes,
+             split_preference, base_lifts, base_lifts_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 goal = excluded.goal,
                 height = excluded.height,
@@ -271,6 +283,11 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
                 other_sports = excluded.other_sports,
                 supplements = excluded.supplements,
                 location_type = excluded.location_type,
+                days_per_week = excluded.days_per_week,
+                session_minutes = excluded.session_minutes,
+                split_preference = excluded.split_preference,
+                base_lifts = excluded.base_lifts,
+                base_lifts_text = excluded.base_lifts_text,
                 updated_at = CURRENT_TIMESTAMP
         """, (
             user_id,
@@ -285,6 +302,11 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
             profile_data.get("other_sports") or "Нет",
             profile_data.get("supplements") or "Нет",
             profile_data.get("location_type") or "gym",
+            profile_data.get("days_per_week"),
+            profile_data.get("session_minutes"),
+            profile_data.get("split_preference"),
+            base_lifts_json,
+            profile_data.get("raw_base_lifts"),
         ))
 
         # 2. Сохраняем оборудование
@@ -312,6 +334,8 @@ def get_user_profile(user_id: int) -> Optional[Dict[str, Any]]:
         res = dict(row)
         res["injuries"] = _loads(res["injuries"], [])
         res["allow_axial"] = bool(res["allow_axial"])
+        res["base_lifts"] = _loads(res.get("base_lifts"), {})
+        res["raw_base_lifts"] = res.get("base_lifts_text")
         return res
 
 

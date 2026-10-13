@@ -111,15 +111,31 @@ def looks_like_report(text: str) -> bool:
     return bool(re.search(r"\d", low) or re.search(r"план|пропуск|пропуст|пропущ|исправлен", low))
 
 
-def _deliver_doc(doc: Optional[dict], send_file: SendFile) -> None:
-    """Отправляет Word-файл. Сбой здесь не должен ломать ответ: текст пользователь уже получил."""
-    if not doc or send_file is None:
+def _deliver_doc(doc: Optional[dict], send_file: SendFile, send: Send, fallback_text: Optional[str] = None) -> None:
+    """
+    Отправляет Word-файл. Если файл отправить нельзя (нет функции отправки или сборка .docx не удалась),
+    и передан fallback_text — присылаем программу текстом, чтобы пользователь не остался без ответа
+    (пункт "не прописывать программу в сообщении, если ворд отправляется").
+    """
+    if not doc:
+        return
+    if send_file is None:
+        if fallback_text:
+            send(fallback_text)
         return
     try:
         data = docs.build_docx(doc["title"], doc["sections"], doc.get("footer"))
+    except Exception:
+        log.exception("Не удалось собрать Word-файл")
+        if fallback_text:
+            send(fallback_text)
+        return
+    try:
         send_file(doc["filename"], data)
     except Exception:
         log.exception("Не удалось отправить Word-файл")
+        if fallback_text:
+            send(fallback_text)
 
 
 # ======================================================================
@@ -140,11 +156,14 @@ def _generate_program(user_id: int, now: datetime.datetime, send: Send, send_fil
         return
     saved = db.get_active_program(user_id)
     send(
-        "✅ Программа готова!\n\n" + coach.format_program_for_view(saved) + "\n\n"
+        "✅ Программа готова! Файл с ней отправляю следующим сообщением.\n\n"
         "Рабочие веса мы подберём по твоим первым отчётам: после тренировки пришли, что и с каким весом ты сделал. "
         "Подсказка по командам — /help."
     )
-    _deliver_doc(coach.program_document(saved), send_file)
+    _deliver_doc(
+        coach.program_document(saved), send_file, send,
+        fallback_text=coach.format_program_for_view(saved),
+    )
 
 
 def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
@@ -161,10 +180,13 @@ def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send
         return
     saved = db.get_active_program(user_id)
     send(
-        "✅ Программа импортирована!\n\n" + coach.format_program_for_view(saved) + "\n\n"
+        "✅ Программа импортирована! Файл с ней отправляю следующим сообщением.\n\n"
         "Проверь упражнения и веса. Если что-то распознано неверно — напиши /reset и пришли программу заново."
     )
-    _deliver_doc(coach.program_document(saved), send_file)
+    _deliver_doc(
+        coach.program_document(saved), send_file, send,
+        fallback_text=coach.format_program_for_view(saved),
+    )
 
 
 def _onboarding(user_id: int, text: str, user: dict, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
@@ -186,7 +208,7 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
         prog = db.get_active_program(user_id)
         send(coach.format_program_for_view(prog))
         if prog:
-            _deliver_doc(coach.program_document(prog), send_file)
+            _deliver_doc(coach.program_document(prog), send_file, send)
     elif cmd == "/generate":
         prog = db.get_active_program(user_id)
         if db.get_user_profile(user_id) is None:
@@ -250,4 +272,4 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
     docs_out: list = []
     send(clean_markdown(coach.process_workout_report(user_id, text, now, doc_out=docs_out)))
     for doc in docs_out:
-        _deliver_doc(doc, send_file)
+        _deliver_doc(doc, send_file, send)
