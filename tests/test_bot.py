@@ -43,7 +43,12 @@ def _install_vk_stub_if_missing():
 
     vk_api = types.ModuleType("vk_api")
     vk_api.VkApi = object
-    vk_api.exceptions = types.SimpleNamespace(ApiError=Exception)
+    class ApiError(Exception):
+        def __init__(self, vk, method, values, raw, error):
+            super().__init__(error.get("error_msg", ""))
+            self.code = error.get("error_code")
+
+    vk_api.exceptions = types.SimpleNamespace(ApiError=ApiError)
     keyboard = types.ModuleType("vk_api.keyboard")
     keyboard.VkKeyboard, keyboard.VkKeyboardColor = VkKeyboard, VkKeyboardColor
     longpoll = types.ModuleType("vk_api.longpoll")
@@ -539,6 +544,43 @@ class DocsTest(DbTestCase):
         bot.send_document(42, "План.docx", b"PKdata")
         self.assertEqual(calls["upload"], (b"PKdata", "План.docx", 42))
         self.assertEqual(calls["send"]["attachment"], "doc-5_77_abc")
+
+    def _bot_with_upload_error(self, error):
+        import main, threading
+        bot = main.Bot.__new__(main.Bot)
+        bot._send_lock = threading.Lock()
+        sent = []
+        class Upload:
+            calls = 0
+            def document_message(self, path, title=None, peer_id=None):
+                Upload.calls += 1
+                raise error
+        class Messages:
+            def send(self, **kw):
+                sent.append(kw)
+        bot.upload, bot.vk = Upload(), types.SimpleNamespace(messages=Messages())
+        return bot, sent, Upload
+
+    def test_docs_access_denied_falls_back_and_stops_retrying(self):
+        import vk_api
+        err = vk_api.exceptions.ApiError(None, "docs.getMessagesUploadServer", {}, {}, {"error_code": 15, "error_msg": "Access denied"})
+        bot, sent, Upload = self._bot_with_upload_error(err)
+        bot.send_document(42, "План.docx", b"PK")
+        self.assertTrue(bot._docs_denied)
+        self.assertEqual(Upload.calls, 1)
+        self.assertIn("Word-файл", sent[0]["message"])
+        bot.send_document(42, "План.docx", b"PK")  # повторно к VK за загрузкой не ходим
+        self.assertEqual(Upload.calls, 1)
+        self.assertEqual(len(sent), 2)
+
+    def test_network_error_on_upload_is_retried_then_reported(self):
+        import requests, time
+        bot, sent, Upload = self._bot_with_upload_error(requests.exceptions.ConnectionError("net"))
+        with mock.patch.object(time, "sleep"):
+            bot.send_document(42, "План.docx", b"PK")
+        self.assertEqual(Upload.calls, 3)
+        self.assertFalse(bot._docs_denied)
+        self.assertIn("Word-файл", sent[0]["message"])
 
 
 class LibraryTest(unittest.TestCase):

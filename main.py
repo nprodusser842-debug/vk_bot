@@ -32,6 +32,7 @@ try:
 except ImportError:  # python-dotenv не обязателен: переменные можно задать в системе
     pass
 
+import requests
 import vk_api
 from vk_api.longpoll import VkEventType, VkLongPoll
 from vk_api.utils import get_random_id
@@ -81,6 +82,8 @@ def split_message(text: str, limit: int = VK_MESSAGE_LIMIT) -> list:
 # 912 — «возможности бота» выключены в настройках сообщества, 100 — клавиатура не принята
 KEYBOARD_ERROR_CODES = (912, 100)
 
+DOCS_UNAVAILABLE_TEXT = "📎 Word-файл сейчас отправить не получилось, но весь план — в сообщении выше. Он сохранится, посмотреть его можно командой /my_program."
+
 
 def parse_incoming(msg) -> Optional[Tuple[int, str]]:
     """
@@ -97,6 +100,8 @@ def parse_incoming(msg) -> Optional[Tuple[int, str]]:
 
 
 class Bot:
+    _docs_denied = False  # True — у ключа нет права «Документы» (ошибка 15), файлы не шлём
+
     def __init__(self, token: str):
         self.vk_session = vk_api.VkApi(token=token)
         self.vk = self.vk_session.get_api()
@@ -105,6 +110,7 @@ class Bot:
         self._user_locks = defaultdict(threading.Lock)  # сообщения одного пользователя — строго по очереди
         self._user_locks_guard = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=WORKERS)
+        self._docs_denied = False
         self._legacy_longpoll = False  # True — слушаем через пользовательский Long Poll (запасной режим)
 
     # ---------- отправка ----------
@@ -135,25 +141,64 @@ class Bot:
                 return
 
     def send_document(self, user_id: int, filename: str, data: bytes) -> None:
-        """Загружает .docx в VK и отправляет пользователю. Для токена сообщества нужно право «Документы»."""
+        """
+        Загружает .docx в VK и отправляет пользователю. Для ключа сообщества нужно право «Документы».
+        Если права нет (ошибка 15) или VK отказал по другой причине, пользователь получает короткое
+        уведомление, а в лог уходит понятная подсказка без длинного трейсбека.
+        """
+        if self._docs_denied:
+            self.send(user_id, DOCS_UNAVAILABLE_TEXT)
+            return
         tmp_dir = tempfile.mkdtemp(prefix="vkbot_")
         try:
             path = os.path.join(tmp_dir, "plan.docx")  # ASCII-имя на диске; красивое название уходит в title
             with open(path, "wb") as f:
                 f.write(data)
-            with self._send_lock:
-                saved = self.upload.document_message(path, title=filename, peer_id=user_id)
+            attachment = self._upload_document(user_id, path, filename)
+            self._send_one(user_id, {
+                "user_id": user_id, "random_id": get_random_id(),
+                "message": "📎 План в Word", "attachment": attachment,
+            })
+        except vk_api.exceptions.ApiError as exc:
+            code = getattr(exc, "code", None)
+            if code == 15:
+                # У ключа нет права «Документы»: повторять бессмысленно, пока владелец не пересоздаст ключ
+                self._docs_denied = True
+                log.error(
+                    "VK отклонил загрузку документа (код 15): у ключа сообщества нет права «Документы». "
+                    "Откройте сообщество → Управление → Работа с API → Ключи доступа, создайте НОВЫЙ ключ "
+                    "с правами «Сообщения сообщества» и «Документы», впишите его в VK_TOKEN и перезапустите бота. "
+                    "До тех пор Word-файлы отправляться не будут, пользователи получают только текст.")
+            else:
+                log.error("VK не принял документ для %s (код %s): %s", user_id, code, exc)
+            self.send(user_id, DOCS_UNAVAILABLE_TEXT)
+        except Exception:
+            log.exception("Не удалось отправить документ пользователю %s", user_id)
+            self.send(user_id, DOCS_UNAVAILABLE_TEXT)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _upload_document(self, user_id: int, path: str, filename: str) -> str:
+        """Загрузка файла в VK с повтором при сетевых сбоях. Ошибки VK API (в том числе 15) пробрасываются сразу."""
+        last_exc = None
+        for attempt in range(3):
+            try:
+                with self._send_lock:
+                    saved = self.upload.document_message(path, title=filename, peer_id=user_id)
                 if isinstance(saved, list):
                     saved = saved[0]
                 doc = saved.get("doc", saved)
                 attachment = f"doc{doc['owner_id']}_{doc['id']}"
                 if doc.get("access_key"):
                     attachment += f"_{doc['access_key']}"
-                self.vk.messages.send(
-                    user_id=user_id, random_id=get_random_id(), message="📎 План в Word", attachment=attachment
-                )
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+                return attachment
+            except vk_api.exceptions.ApiError:
+                raise
+            except (requests.exceptions.RequestException, KeyError) as exc:
+                last_exc = exc
+                log.warning("Загрузка документа не удалась (попытка %d/3): %s", attempt + 1, exc)
+                time.sleep(1 + attempt)
+        raise last_exc
 
     # ---------- обработка ----------
 
