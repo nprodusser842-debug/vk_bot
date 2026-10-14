@@ -92,11 +92,16 @@ def init_db():
             other_sports TEXT,                     -- Описание других нагрузок (бег, борьба, физический труд)
             supplements TEXT,                      -- Креатин, протеин, фарма и т.д.
             location_type TEXT,                    -- 'gym', 'home', 'street'
-            days_per_week INTEGER,                 -- Сколько дней в неделю готов тренироваться (1-7)
-            session_minutes INTEGER,               -- Желаемая длительность одной тренировки, минут
+            days_per_week INTEGER,                 -- Сколько дней в неделю готов тренироваться (1-7, сводно)
+            session_minutes INTEGER,               -- Средняя желаемая длительность тренировки, минут (сводно)
+            training_days TEXT DEFAULT '[]',       -- JSON-массив дней недели (0=Пн ... 6=Вс), нужен для напоминаний
+            session_minutes_by_day TEXT DEFAULT '{}', -- JSON {"0": 60, "2": 45, ...}: длительность по дням, если отличается
             split_preference TEXT,                 -- 'full_body' | 'upper_lower' | 'ppl' | 'bro_split' | NULL
             base_lifts TEXT DEFAULT '{}',          -- JSON с известными рабочими весами/повторами ключевых движений
             base_lifts_text TEXT,                  -- Как атлет описал свои показатели своими словами
+            weights_range TEXT DEFAULT '{}',       -- JSON: диапазон/шаг гантелей, мин. блин для штанги
+            weights_range_text TEXT,               -- Как атлет описал наличный разброс весов своими словами
+            reminders_enabled INTEGER DEFAULT 1,   -- Напоминания о тренировке (вечер накануне + утро в день)
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
         );
@@ -146,7 +151,20 @@ def init_db():
         );
         """)
 
-        # 6. Логи тренировок и отчётов
+        # 6. Журнал отправленных напоминаний — защита от дублей при перезапуске/повторной проверке
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS reminder_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            local_date TEXT NOT NULL,              -- YYYY-MM-DD (дата в часовом поясе бота)
+            kind TEXT NOT NULL,                    -- 'evening' (накануне) | 'morning' (в день тренировки)
+            sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, local_date, kind),
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+
+        # 7. Логи тренировок и отчётов
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS workout_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,6 +187,11 @@ def init_db():
         _ensure_column(cursor, "profiles", "split_preference", "TEXT")
         _ensure_column(cursor, "profiles", "base_lifts", "TEXT DEFAULT '{}'")
         _ensure_column(cursor, "profiles", "base_lifts_text", "TEXT")
+        _ensure_column(cursor, "profiles", "training_days", "TEXT DEFAULT '[]'")
+        _ensure_column(cursor, "profiles", "session_minutes_by_day", "TEXT DEFAULT '{}'")
+        _ensure_column(cursor, "profiles", "weights_range", "TEXT DEFAULT '{}'")
+        _ensure_column(cursor, "profiles", "weights_range_text", "TEXT")
+        _ensure_column(cursor, "profiles", "reminders_enabled", "INTEGER DEFAULT 1")
         _ensure_column(cursor, "workout_logs", "program_id", "INTEGER")
         _ensure_column(cursor, "workout_logs", "weights_before", "TEXT DEFAULT '{}'")
 
@@ -191,6 +214,10 @@ def init_db():
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_workout_logs_user_date
             ON workout_logs(user_id, workout_date)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_reminder_log_lookup
+            ON reminder_log(local_date, kind)
         """)
 
     # WAL: читатели не блокируют писателя; режим сохраняется в файле БД.
@@ -253,6 +280,11 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
     """Завершает онбординг, сохраняя профиль, инвентарь и переключая пользователя в активный режим."""
     injuries_json = json.dumps(profile_data.get("injuries") or [], ensure_ascii=False)
     base_lifts_json = json.dumps(profile_data.get("base_lifts") or {}, ensure_ascii=False)
+    training_days_json = json.dumps(profile_data.get("training_days") or [], ensure_ascii=False)
+    session_minutes_by_day_json = json.dumps(
+        {str(k): v for k, v in (profile_data.get("session_minutes_by_day") or {}).items()}, ensure_ascii=False
+    )
+    weights_range_json = json.dumps(profile_data.get("weights_range") or {}, ensure_ascii=False)
     tags = sorted({t.strip() for t in equipment_tags if t and t.strip()})  # без дублей и пустых
 
     with get_connection() as conn:
@@ -269,8 +301,9 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
             INSERT INTO profiles
             (user_id, goal, height, weight, age, sex, training_exp, injuries, allow_axial,
              other_sports, supplements, location_type, days_per_week, session_minutes,
-             split_preference, base_lifts, base_lifts_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             training_days, session_minutes_by_day, split_preference, base_lifts, base_lifts_text,
+             weights_range, weights_range_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 goal = excluded.goal,
                 height = excluded.height,
@@ -285,9 +318,13 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
                 location_type = excluded.location_type,
                 days_per_week = excluded.days_per_week,
                 session_minutes = excluded.session_minutes,
+                training_days = excluded.training_days,
+                session_minutes_by_day = excluded.session_minutes_by_day,
                 split_preference = excluded.split_preference,
                 base_lifts = excluded.base_lifts,
                 base_lifts_text = excluded.base_lifts_text,
+                weights_range = excluded.weights_range,
+                weights_range_text = excluded.weights_range_text,
                 updated_at = CURRENT_TIMESTAMP
         """, (
             user_id,
@@ -304,9 +341,13 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
             profile_data.get("location_type") or "gym",
             profile_data.get("days_per_week"),
             profile_data.get("session_minutes"),
+            training_days_json,
+            session_minutes_by_day_json,
             profile_data.get("split_preference"),
             base_lifts_json,
             profile_data.get("raw_base_lifts"),
+            weights_range_json,
+            profile_data.get("raw_weights_range"),
         ))
 
         # 2. Сохраняем оборудование
@@ -336,6 +377,12 @@ def get_user_profile(user_id: int) -> Optional[Dict[str, Any]]:
         res["allow_axial"] = bool(res["allow_axial"])
         res["base_lifts"] = _loads(res.get("base_lifts"), {})
         res["raw_base_lifts"] = res.get("base_lifts_text")
+        res["training_days"] = sorted({int(d) for d in _loads(res.get("training_days"), [])})
+        minutes_by_day = _loads(res.get("session_minutes_by_day"), {})
+        res["session_minutes_by_day"] = {int(k): int(v) for k, v in minutes_by_day.items()}
+        res["weights_range"] = _loads(res.get("weights_range"), {})
+        res["raw_weights_range"] = res.get("weights_range_text")
+        res["reminders_enabled"] = bool(res.get("reminders_enabled", 1))
         return res
 
 
@@ -347,6 +394,68 @@ def get_user_equipment(user_id: int) -> List[str]:
             (user_id,),
         ).fetchall()
         return [r["equipment_tag"] for r in rows]
+
+
+def set_reminders_enabled(user_id: int, enabled: bool) -> None:
+    """Включает/выключает напоминания о тренировках для пользователя."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE profiles SET reminders_enabled = ? WHERE user_id = ?",
+            (1 if enabled else 0, user_id),
+        )
+
+
+def save_schedule(user_id: int, days: List[int], minutes_by_day: Dict[int, int]) -> None:
+    """Меняет расписание тренировок в уже существующем профиле (дни недели 0=Пн..6=Вс + минуты по дням)."""
+    days = sorted({int(d) for d in days})
+    minutes = {str(d): int(minutes_by_day[d]) for d in days}
+    avg = round(sum(minutes.values()) / len(minutes)) if minutes else None
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE profiles SET training_days = ?, session_minutes_by_day = ?, days_per_week = ?, "
+            "session_minutes = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+            (json.dumps(days), json.dumps(minutes), len(days), avg, user_id),
+        )
+
+
+# ==================== НАПОМИНАНИЯ О ТРЕНИРОВКАХ ====================
+
+def get_users_for_reminder(weekday: int) -> List[int]:
+    """
+    user_id активных атлетов с включёнными напоминаниями, у которых в этот день недели
+    (0=Пн ... 6=Вс) по расписанию стоит тренировка. Фильтрация по JSON-списку — в Python,
+    чтобы не зависеть от сборки SQLite с поддержкой JSON1.
+    """
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT u.user_id AS user_id, p.training_days AS training_days
+            FROM users u
+            JOIN profiles p ON p.user_id = u.user_id
+            WHERE u.fsm_state = 'ACTIVE' AND u.is_active = 1
+              AND COALESCE(p.reminders_enabled, 1) = 1
+        """).fetchall()
+    result = []
+    for r in rows:
+        days = {int(d) for d in _loads(r["training_days"], [])}
+        if weekday in days:
+            result.append(r["user_id"])
+    return result
+
+
+def claim_reminder(user_id: int, local_date: str, kind: str) -> bool:
+    """
+    Атомарно фиксирует факт отправки напоминания. True — ещё не отправляли (можно слать и слать сейчас),
+    False — уже отправлено (дубль, например из-за перезапуска бота или повторной проверки).
+    """
+    with get_connection(immediate=True) as conn:
+        try:
+            conn.execute(
+                "INSERT INTO reminder_log (user_id, local_date, kind) VALUES (?, ?, ?)",
+                (user_id, local_date, kind),
+            )
+            return True
+        except sqlite3.IntegrityError:
+            return False
 
 
 # ==================== ОПЕРАЦИИ С ПРОГРАММОЙ ТРЕНИРОВОК ====================

@@ -1,0 +1,103 @@
+"""
+Подгонка весов под то, что физически есть у атлета: ряд гантелей (мин / макс / шаг)
+и минимальный блин для штанги. Модель может ошибиться с округлением, поэтому итоговые веса
+всегда проходят через этот модуль — и при составлении программы, и при пересчёте по отчётам.
+
+Формат weights_range (хранится в профиле):
+  {"dumbbell_min": 4, "dumbbell_max": 32, "dumbbell_step": 2, "plate_min_kg": 1.25}
+Любой ключ может отсутствовать — тогда соответствующее ограничение просто не применяется.
+"""
+
+from typing import Any, Dict, Optional
+
+from core import exercises_db
+
+BAR_KG = 20.0  # стандартный гриф; для более лёгких (женских, тренировочных) весов подгонка не делается
+
+
+def exercise_kind(ex: Dict[str, Any]) -> Optional[str]:
+    """'dumbbell' / 'barbell' / None — какой снаряд определяет шаг веса упражнения."""
+    lib = exercises_db.EXERCISES_BY_ID.get(ex.get("exercise_id") or "")
+    if lib:
+        equipment = set(lib.get("equipment", []))
+        if "dumbbells" in equipment:
+            return "dumbbell"
+        if "barbell" in equipment:
+            return "barbell"
+        return None
+    # Упражнение из программы атлета (нет id в библиотеке) — определяем по названию
+    name = str(ex.get("exercise_name") or "").lower()
+    if "гантел" in name:
+        return "dumbbell"
+    if "штанг" in name:
+        return "barbell"
+    return None
+
+
+def _grid_step(kind: str, wr: Dict[str, Any]) -> Optional[float]:
+    if kind == "dumbbell":
+        step = wr.get("dumbbell_step")
+    else:
+        plate = wr.get("plate_min_kg")
+        step = plate * 2 if plate else None  # блины вешаются с двух сторон
+    return float(step) if step and step > 0 else None
+
+
+def snap_weight(weight: float, kind: Optional[str], wr: Optional[Dict[str, Any]]) -> float:
+    """Ближайший реально собираемый вес. Без данных об оборудовании возвращает вес как есть."""
+    if not kind or not wr or weight <= 0:
+        return weight
+
+    if kind == "dumbbell":
+        lo, hi = wr.get("dumbbell_min"), wr.get("dumbbell_max")
+        step = _grid_step(kind, wr)
+        if lo is None or hi is None:
+            return weight
+        w = min(max(weight, lo), hi)
+        if step:
+            w = lo + round((w - lo) / step) * step
+            w = min(w, hi)
+        return round(w, 2)
+
+    # штанга
+    step = _grid_step(kind, wr)
+    if step is None or weight < BAR_KG:
+        return weight
+    return round(BAR_KG + round((weight - BAR_KG) / step) * step, 2)
+
+
+def next_up(weight: float, kind: Optional[str], wr: Optional[Dict[str, Any]]) -> float:
+    """Следующий доступный вес выше текущего; если выше ничего нет (максимум гантелей) — текущий."""
+    if not kind or not wr:
+        return weight
+    if kind == "dumbbell":
+        hi = wr.get("dumbbell_max")
+        step = _grid_step(kind, wr)
+        if hi is None or not step:
+            return weight
+        nxt = snap_weight(weight, kind, wr)
+        if nxt <= weight:
+            nxt = round(nxt + step, 2)
+        return min(nxt, hi) if nxt <= hi else weight
+    step = _grid_step(kind, wr)
+    if step is None or weight < BAR_KG:
+        return weight
+    nxt = snap_weight(weight, kind, wr)
+    return nxt if nxt > weight else round(nxt + step, 2)
+
+
+def fit_progression(
+    ex: Dict[str, Any], new_w: float, old_w: float, wr: Optional[Dict[str, Any]]
+) -> float:
+    """
+    Приводит вес, предложенный моделью, к реальному набору. Если вес должен был вырасти, но после
+    округления не вырос (шаг крупнее, чем прибавка), поднимаем до следующего доступного значения.
+    Если упираемся в максимум гантелей — вес остаётся прежним (сообщение тренера предложит другой путь).
+    """
+    kind = exercise_kind(ex)
+    if not kind or not wr:
+        return new_w
+    fitted = snap_weight(new_w, kind, wr)
+    if new_w > old_w and fitted <= old_w:
+        fitted = max(fitted, next_up(old_w, kind, wr))
+    return fitted

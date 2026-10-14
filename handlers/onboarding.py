@@ -6,7 +6,7 @@
 """
 
 import re
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 
@@ -82,9 +82,26 @@ FREQUENCY_WORDS = {
     "пять": 5, "шесть": 6, "семь": 7,
 }
 
+# Дни недели: 0 = понедельник ... 6 = воскресенье
+WEEKDAY_ABBR = {"пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6}
+WEEKDAY_PREFIX = {"поне": 0, "втор": 1, "сред": 2, "четв": 3, "пятн": 4, "субб": 5, "воск": 6}
+WEEKDAY_RE = re.compile(
+    r"\b(пн|вт|ср|чт|пт|сб|вс)\b|\b(понедельник\w*|вторник\w*|сред[ауы]\b|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)"
+)
+WEEKDAY_NAMES_RU = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+WEEKDAY_SHORT_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+
+# Если атлет назвал только количество дней (без конкретных дат) — разносим их равномерно по неделе,
+# чтобы были реальные дни для напоминаний и восстановление между тренировками было логичным.
+AUTO_SCHEDULE_DAYS = {
+    1: [2], 2: [1, 4], 3: [0, 2, 4], 4: [0, 1, 3, 4],
+    5: [0, 1, 2, 3, 4], 6: [0, 1, 2, 3, 4, 5], 7: [0, 1, 2, 3, 4, 5, 6],
+}
+
 MAX_FREE_TEXT = 500
 MIN_PROGRAM_LEN = 20
 MIN_BASE_LIFTS_LEN = 2
+DEFAULT_SESSION_MINUTES = 60
 
 
 # ======================================================================
@@ -146,19 +163,16 @@ def get_step_keyboard(state: str, draft: dict) -> Optional[str]:
             [("Уличная площадка / Турники 🌳", VkKeyboardColor.SECONDARY)],
         ])
 
-    if state == "STEP_FREQUENCY":
+    if state in ("STEP_SCHEDULE", "EDIT_SCHEDULE"):
         return build_keyboard([
-            [("2 дня в неделю", VkKeyboardColor.SECONDARY), ("3 дня в неделю", VkKeyboardColor.PRIMARY)],
-            [("4 дня в неделю", VkKeyboardColor.PRIMARY), ("5 дней в неделю", VkKeyboardColor.PRIMARY)],
-            [("6 дней в неделю", VkKeyboardColor.SECONDARY)],
+            [("Пн, Ср, Пт — 60 мин", VkKeyboardColor.PRIMARY)],
+            [("Вт, Чт, Сб — 60 мин", VkKeyboardColor.PRIMARY)],
+            [("Пн-Пт — 45 мин", VkKeyboardColor.SECONDARY)],
         ])
 
-    if state == "STEP_SESSION_DURATION":
+    if state == "STEP_WEIGHTS_RANGE":
         return build_keyboard([
-            [("30-45 минут", VkKeyboardColor.PRIMARY)],
-            [("45-60 минут", VkKeyboardColor.PRIMARY)],
-            [("60-90 минут", VkKeyboardColor.PRIMARY)],
-            [("90+ минут", VkKeyboardColor.SECONDARY)],
+            [("Стандартный набор ✅", VkKeyboardColor.POSITIVE)],
         ])
 
     if state == "STEP_SPLIT":
@@ -183,6 +197,14 @@ INJURIES_PROMPT = (
     "Есть ли старые травмы или боли в суставах?\n"
     "Нажимай на кнопки суставов, которые беспокоят, или нажми «Все суставы здоровы ✅».\n"
     "Если есть острая боль или диагноз — сначала лучше обратиться к врачу."
+)
+
+SCHEDULE_PROMPT = (
+    "📅 В какие дни недели ты тренируешься и сколько минут есть на каждую тренировку?\n"
+    "• Время одинаковое: «Пн, Ср, Пт по 60 минут»\n"
+    "• По-разному: «Пн 90, Ср 60, Пт 45»\n"
+    "• Дни пока не знаешь: «3 дня в неделю, 60 минут» — разнесу по неделе сам.\n"
+    "По этим дням буду присылать напоминания."
 )
 
 PROGRAM_CHOICE_PROMPT = (
@@ -213,9 +235,17 @@ REPROMPTS = {
         "Не нашёл в сообщении номеров из списка. Пришли номера через пробел или запятую "
         "(можно диапазоном: 1-5), «Все», «Все, кроме 7, 9» или «Нет», если инвентаря нет."
     ),
-    "STEP_FREQUENCY": "Сколько дней в неделю готов тренироваться? Напиши число от 1 до 7 или выбери кнопкой.",
-    "STEP_SESSION_DURATION": (
-        "Не разобрал длительность. Укажи время одной тренировки в минутах (например, 60) или выбери кнопкой."
+    "STEP_SCHEDULE": (
+        "Не разобрал расписание. Напиши дни недели и, если время разное, минуты у каждого "
+        "(например: «Пн 60, Ср 45, Пт 90») или просто «3 дня в неделю, 60 минут»."
+    ),
+    "EDIT_SCHEDULE": (
+        "Не разобрал расписание. Напиши дни недели и минуты, например «Пн 60, Ср 45, Пт 90», "
+        "или «отмена», чтобы оставить как было."
+    ),
+    "STEP_WEIGHTS_RANGE": (
+        "Не получилось разобрать. Напиши диапазон и шаг гантелей/блинов (например: «Гантели 4-32 кг шаг 2, "
+        "блины от 1.25 кг») или нажми «Стандартный набор ✅»."
     ),
     "STEP_SPLIT": "Выбери желаемый формат сплита кнопкой ниже 👇",
     "STEP_PROGRAM_CHOICE": "Выбери вариант кнопкой ниже 👇",
@@ -229,6 +259,26 @@ REPROMPTS = {
 def _reprompt(state: str, draft: dict) -> Response:
     msg = REPROMPTS.get(state, "Не совсем понял ответ. Пожалуйста, воспользуйся кнопками.")
     return msg, get_step_keyboard(state, draft)
+
+
+def format_schedule_short(schedule: dict) -> str:
+    """«Пн, Ср, Пт (~60 мин)» или «Пн 90 мин, Ср 60 мин», если время по дням разное."""
+    by_day = schedule["minutes_by_day"]
+    if len(set(by_day.values())) > 1:
+        return ", ".join(f"{WEEKDAY_SHORT_RU[d]} {m} мин" for d, m in sorted(by_day.items()))
+    return f"{', '.join(WEEKDAY_SHORT_RU[d] for d in schedule['days'])} (~{next(iter(by_day.values()))} мин)"
+
+
+def _after_schedule(user_id: int, draft: dict, ack: str) -> Response:
+    """Общее продолжение после того, как расписание (и, если нужно, диапазон весов) собраны."""
+    if draft.get("training_exp") == "advanced":
+        _save(user_id, "STEP_SPLIT", draft)
+        msg = f"{ack}\n\n🧩 У тебя богатый опыт — выбери желаемый формат сплита:"
+        return msg, get_step_keyboard("STEP_SPLIT", draft)
+
+    _save(user_id, "STEP_PROGRAM_CHOICE", draft)
+    msg = f"{ack}\n\n{PROGRAM_CHOICE_PROMPT}"
+    return msg, get_step_keyboard("STEP_PROGRAM_CHOICE", draft)
 
 
 # ======================================================================
@@ -364,6 +414,99 @@ def parse_duration(text: str) -> Optional[int]:
     return minutes
 
 
+def _weekday_of(match: "re.Match") -> int:
+    word = match.group(0)
+    return WEEKDAY_ABBR[word] if word in WEEKDAY_ABBR else WEEKDAY_PREFIX[word[:4]]
+
+
+def parse_schedule(text: str) -> Optional[dict]:
+    """
+    Разбирает расписание одним сообщением. Возвращает
+    {"days": [0, 2, 4], "minutes_by_day": {0: 90, 2: 60, 4: 45}} или None, если не распознано.
+
+    Понимает: «Пн 90, Ср 60, Пт 45» (у каждого дня своё время, запятые не обязательны),
+    «Пн, Ср, Пт по 60 минут», «Пн-Пт 45 мин», «по часу: вт, чт» и — если дни не названы —
+    просто количество: «3 дня в неделю, 60 минут» (дни разносятся по неделе автоматически).
+    Если время не указано нигде, ставится 60 минут.
+    """
+    low = _norm(text)
+
+    # Диапазон «Пн-Пт» — одна длительность на все дни
+    range_m = re.search(r"\b(пн|вт|ср|чт|пт|сб|вс)\s*[-–—]\s*(пн|вт|ср|чт|пт|сб|вс)\b", low)
+    if range_m:
+        start, end = WEEKDAY_ABBR[range_m.group(1)], WEEKDAY_ABBR[range_m.group(2)]
+        days = sorted(set(range(start, end + 1) if end >= start else list(range(start, 7)) + list(range(0, end + 1))))
+        minutes = parse_duration(low[range_m.end():]) or parse_duration(low[:range_m.start()]) or DEFAULT_SESSION_MINUTES
+        return {"days": days, "minutes_by_day": {d: minutes for d in days}}
+
+    # Перечисление дней: время каждого дня — число сразу после него (до следующего дня недели)
+    tokens = list(WEEKDAY_RE.finditer(low))
+    if tokens:
+        loose = parse_duration(low[:tokens[0].start()])  # «по 60 минут: пн, ср»
+        own: Dict[int, Optional[int]] = {}
+        for i, m in enumerate(tokens):
+            seg_end = tokens[i + 1].start() if i + 1 < len(tokens) else len(low)
+            own[_weekday_of(m)] = parse_duration(low[m.end():seg_end])
+        days = sorted(own)
+        minutes_by_day: Dict[int, int] = {}
+        for i, d in enumerate(days):
+            if own[d]:
+                minutes_by_day[d] = own[d]
+                continue
+            right = next((own[x] for x in days[i + 1:] if own[x]), None)  # «Пн, Ср, Пт по 60» -> 60 всем
+            left = next((own[x] for x in reversed(days[:i]) if own[x]), None)
+            minutes_by_day[d] = loose or right or left or DEFAULT_SESSION_MINUTES
+        return {"days": days, "minutes_by_day": minutes_by_day}
+
+    # Дни не названы: «3 дня в неделю, 60 минут»
+    freq = parse_frequency(low)
+    if freq:
+        without_freq = re.sub(r"\d+\s*(?:дн|раз)\w*", " ", low)
+        minutes = parse_duration(without_freq) or DEFAULT_SESSION_MINUTES
+        days = AUTO_SCHEDULE_DAYS[freq]
+        return {"days": days, "minutes_by_day": {d: minutes for d in days}}
+
+    return None
+
+
+def _num(m: "re.Match", i: int) -> float:
+    return float(m.group(i).replace(",", "."))
+
+
+def parse_weights_range(text: str, need_dumbbells: bool = True, need_barbell: bool = True) -> Optional[dict]:
+    """
+    Ряд гантелей и минимальный блин. Возвращает:
+      {}   — «стандартный набор» / «не знаю» (ограничений не накладываем),
+      dict — распознанные значения (dumbbell_min / dumbbell_max / dumbbell_step / plate_min_kg),
+      None — ничего не поняли.
+    Если спрашивали про один снаряд, ключевое слово не обязательно: «2-40 шаг 2» или просто «1.25».
+    """
+    low = _norm(text).replace(",", ".")
+    if re.search(r"станд|не знаю|не помню|обычн|нет данных|не важно", low):
+        return {}
+
+    result: dict = {}
+    num = r"(\d+(?:\.\d+)?)"
+    dumb = re.search(rf"гантел\w*\D{{0,12}}{num}\D{{1,6}}{num}", low)
+    if not dumb and need_dumbbells and not need_barbell:
+        dumb = re.search(rf"{num}\s*(?:-|–|—|до)\s*{num}", low)
+    if dumb:
+        lo, hi = sorted((_num(dumb, 1), _num(dumb, 2)))
+        if 0.5 <= lo and hi <= 200 and lo < hi:
+            result["dumbbell_min"], result["dumbbell_max"] = lo, hi
+            step = re.search(rf"(?:шаг\w*|через)\D{{0,8}}{num}", low)
+            if step and 0.25 <= _num(step, 1) <= 25:
+                result["dumbbell_step"] = _num(step, 1)
+
+    plate = re.search(rf"(?:блин\w*|диск\w*)\D{{0,12}}{num}", low)
+    if not plate and need_barbell and not need_dumbbells:
+        plate = re.search(num, low)
+    if plate and 0.25 <= _num(plate, 1) <= 10:
+        result["plate_min_kg"] = _num(plate, 1)
+
+    return result or None
+
+
 def parse_split(text: str) -> Optional[str]:
     low = _norm(text)
     if "фулбод" in low or "фулл боди" in low or "full body" in low:
@@ -425,6 +568,11 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
             "Давай настроим твой профиль. Выбери свою главную цель:"
         )
         return msg, get_step_keyboard("STEP_GOAL", draft)
+
+    # Анкета, начатая до объединения вопросов о частоте и длительности в один шаг
+    if state in ("STEP_FREQUENCY", "STEP_SESSION_DURATION"):
+        _save(user_id, "STEP_SCHEDULE", draft)
+        return SCHEDULE_PROMPT, get_step_keyboard("STEP_SCHEDULE", draft)
 
     # Пустое сообщение (стикер, фото и т.п.) на любом шаге анкеты
     if not clean_text:
@@ -512,9 +660,8 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
             _save(user_id, "STEP_OTHER_SPORTS", draft)
             msg = (
                 "Отлично, никаких ограничений по технике!\n\n"
-                "🏃‍♂️ Занимаешься ли ты другими видами спорта или имеешь тяжелую работу?\n"
-                "(Например: бег 2 раза в неделю, борьба, футбол, работа на ногах весь день).\n"
-                "Если других нагрузок нет, просто напиши «Нет»."
+                "🏃‍♂️ Есть ли другие нагрузки (спорт, тяжёлая работа) или добавки/фарма, которые влияют на восстановление?\n"
+                "Например: бег 2 раза в неделю, работа на ногах, креатин. Если ничего нет — напиши «Нет»."
             )
             return msg, None
 
@@ -529,8 +676,8 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
                 head = "Хорошо, ограничений нет."
             msg = (
                 f"{head}\n\n"
-                "🏃‍♂️ Занимаешься ли ты другими видами спорта или имеешь тяжелую физическую работу?\n"
-                "Если других нагрузок нет, напиши «Нет»."
+                "🏃‍♂️ Есть ли другие нагрузки (спорт, тяжёлая работа) или добавки/фарма, которые влияют на восстановление?\n"
+                "Например: бег 2 раза в неделю, работа на ногах, креатин. Если ничего нет — напиши «Нет»."
             )
             return msg, None
 
@@ -567,19 +714,16 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
             get_step_keyboard("STEP_INJURIES", draft),
         )
 
-    # ---------------- 5. ДРУГОЙ СПОРТ ----------------
+    # ---------------- 5. ДРУГИЕ НАГРУЗКИ И ДОБАВКИ (один вопрос) ----------------
     if state == "STEP_OTHER_SPORTS":
         draft["other_sports"] = clean_text[:MAX_FREE_TEXT]
-        _save(user_id, "STEP_SUPPLEMENTS", draft)
-        msg = (
-            "Принято, учту это при расчете тренировочного объема!\n\n"
-            "💊 Принимаешь ли какие-то добавки или спортпит?\n"
-            "(Креатин, протеин, витамины, предтрены, терапия/фарма).\n"
-            "Если ничего не принимаешь, напиши «Нет»."
+        _save(user_id, "STEP_LOCATION", draft)
+        return (
+            "Принято, учту это при расчёте объёма!\n\nГде ты планируешь тренироваться чаще всего?",
+            get_step_keyboard("STEP_LOCATION", draft),
         )
-        return msg, None
 
-    # ---------------- 6. ДОБАВКИ ----------------
+    # ---------------- 6. ДОБАВКИ (для анкет, начатых до объединения вопросов) ----------------
     if state == "STEP_SUPPLEMENTS":
         draft["supplements"] = clean_text[:MAX_FREE_TEXT]
         _save(user_id, "STEP_LOCATION", draft)
@@ -620,47 +764,79 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
 
         # Собственный вес доступен всегда; порядок детерминирован
         draft["equipment"] = ["bodyweight"] + sorted(tags)
-        _save(user_id, "STEP_FREQUENCY", draft)
+        _save(user_id, "STEP_SCHEDULE", draft)
 
-        msg = (
-            f"✅ Инвентарь сохранен (позиций из списка: {len(tags)}).\n\n"
-            "📅 Сколько дней в неделю ты готов и реально можешь тренироваться?"
-        )
-        return msg, get_step_keyboard("STEP_FREQUENCY", draft)
+        msg = f"✅ Инвентарь сохранен (позиций из списка: {len(tags)}).\n\n{SCHEDULE_PROMPT}"
+        return msg, get_step_keyboard("STEP_SCHEDULE", draft)
 
-    # ---------------- 8.1. ЧАСТОТА ТРЕНИРОВОК ----------------
-    if state == "STEP_FREQUENCY":
-        freq = parse_frequency(clean_text)
-        if freq is None:
+    # ---------------- 8.1. РАСПИСАНИЕ: ДНИ НЕДЕЛИ + ДЛИТЕЛЬНОСТЬ ----------------
+    if state == "STEP_SCHEDULE":
+        schedule = parse_schedule(clean_text)
+        if schedule is None:
             return _reprompt(state, draft)
 
-        draft["days_per_week"] = freq
-        _save(user_id, "STEP_SESSION_DURATION", draft)
-        msg = (
-            f"Принял: {freq} дн./нед.\n\n"
-            "⏱ Сколько времени готов уделять ОДНОЙ тренировке? Укажи в минутах (например, 60) "
-            "или выбери вариант кнопкой."
+        draft["training_days"] = schedule["days"]
+        draft["session_minutes_by_day"] = {str(d): m for d, m in schedule["minutes_by_day"].items()}
+        draft["days_per_week"] = len(schedule["days"])
+        avg_minutes = round(sum(schedule["minutes_by_day"].values()) / len(schedule["minutes_by_day"]))
+        draft["session_minutes"] = avg_minutes
+
+        ack = (
+            f"Принял расписание: {format_schedule_short(schedule)}.\n"
+            "🔔 Напомню вечером накануне и утром в день тренировки (отключить — /reminders_off)."
         )
-        return msg, get_step_keyboard("STEP_SESSION_DURATION", draft)
 
-    # ---------------- 8.2. ДЛИТЕЛЬНОСТЬ ТРЕНИРОВКИ ----------------
-    if state == "STEP_SESSION_DURATION":
-        minutes = parse_duration(clean_text)
-        if minutes is None:
-            return _reprompt(state, draft)
-
-        draft["session_minutes"] = minutes
-        if draft.get("training_exp") == "advanced":
-            _save(user_id, "STEP_SPLIT", draft)
+        equip = set(draft.get("equipment") or [])
+        if equip & {"barbell", "dumbbells"}:
+            _save(user_id, "STEP_WEIGHTS_RANGE", draft)
+            parts = []
+            if "dumbbells" in equip:
+                parts.append("гантели — диапазон и шаг (например: «Гантели 4-32 кг, шаг 2»)")
+            if "barbell" in equip:
+                parts.append("блины для штанги — минимальный вес одного блина (например: «Блины от 1.25 кг»)")
             msg = (
-                f"Принял: ~{minutes} мин. на тренировку.\n\n"
-                "🧩 У тебя богатый опыт — выбери желаемый формат сплита:"
+                f"{ack}\n\n"
+                f"⚖️ Последний технический момент: укажи {' и '.join(parts)}.\n"
+                "Это поможет не предлагать веса, которых у тебя физически нет, и которые нельзя собрать "
+                "с таким шагом. Если всё стандартное или не знаешь — жми «Стандартный набор ✅»."
             )
-            return msg, get_step_keyboard("STEP_SPLIT", draft)
+            return msg, get_step_keyboard("STEP_WEIGHTS_RANGE", draft)
 
-        _save(user_id, "STEP_PROGRAM_CHOICE", draft)
-        msg = f"Принял: ~{minutes} мин. на тренировку.\n\n{PROGRAM_CHOICE_PROMPT}"
-        return msg, get_step_keyboard("STEP_PROGRAM_CHOICE", draft)
+        return _after_schedule(user_id, draft, ack)
+
+    # ---------------- 8.2. ДИАПАЗОН ВЕСОВ ГАНТЕЛЕЙ / БЛИНОВ (если есть) ----------------
+    if state == "STEP_WEIGHTS_RANGE":
+        equip = set(draft.get("equipment") or [])
+        weights_range = parse_weights_range(
+            clean_text, need_dumbbells="dumbbells" in equip, need_barbell="barbell" in equip
+        )
+        if weights_range is None:
+            return _reprompt(state, draft)
+
+        draft["weights_range"] = weights_range
+        draft["raw_weights_range"] = clean_text[:MAX_FREE_TEXT]
+        ack = (
+            "Ряд весов записал: программа и прогрессия будут строиться только из того, что у тебя реально есть."
+            if weights_range else
+            "Принял, считаю набор весов стандартным."
+        )
+        return _after_schedule(user_id, draft, ack)
+
+    # ---------------- СМЕНА РАСПИСАНИЯ ПО КОМАНДЕ /schedule (анкета заново не проходится) ----------------
+    if state == "EDIT_SCHEDULE":
+        if low in ("отмена", "/cancel", "cancel"):
+            db.update_fsm_state(user_id, "ACTIVE", {})
+            return "Ок, расписание не менял.", None
+        schedule = parse_schedule(clean_text)
+        if schedule is None:
+            return _reprompt(state, draft)
+        old = db.get_user_profile(user_id) or {}
+        db.save_schedule(user_id, schedule["days"], schedule["minutes_by_day"])
+        db.update_fsm_state(user_id, "ACTIVE", {})
+        msg = f"✅ Расписание обновлено: {format_schedule_short(schedule)}.\n🔔 Напоминания придут по новым дням."
+        if old.get("days_per_week") and old["days_per_week"] != len(schedule["days"]):
+            msg += "\nЧисло тренировок в неделю изменилось — чтобы программа это учла, пересобери её: /generate да"
+        return msg, None
 
     # ---------------- 8.3. ЖЕЛАЕМЫЙ СПЛИТ (только опытные) ----------------
     if state == "STEP_SPLIT":

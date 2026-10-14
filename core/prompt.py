@@ -33,6 +33,7 @@ BASE_LIFT_LABELS = {
     "overhead_press": "жим стоя",
     "pullups": "подтягивания (макс. повторов)",
 }
+WEEKDAY_SHORT_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
 # Общая схема программы для генерации и импорта
 PROGRAM_JSON_SCHEMA = """{
@@ -75,6 +76,56 @@ def _format_base_lifts(profile: dict) -> str:
     return "  нет данных"
 
 
+def _format_schedule(profile: dict) -> str:
+    """Расписание для промпта. День программы №i соответствует i-му дню расписания (цикл идёт по порядку)."""
+    days = sorted(profile.get("training_days") or [])
+    minutes_by_day = profile.get("session_minutes_by_day") or {}
+    session_minutes = profile.get("session_minutes") or 60
+    if not days:
+        days_per_week = profile.get("days_per_week") or 3
+        return f"{days_per_week} дней в неделю, ~{session_minutes} мин каждая"
+    per_day = [minutes_by_day.get(d, session_minutes) for d in days]
+    if len(set(per_day)) > 1:
+        return "; ".join(
+            f"День {i} программы ↔ {WEEKDAY_SHORT_RU[d]}, ~{m} мин" for i, (d, m) in enumerate(zip(days, per_day), start=1)
+        )
+    return f"{', '.join(WEEKDAY_SHORT_RU[d] for d in days)} — ~{session_minutes} мин каждая"
+
+
+def format_weights_constraint(profile: dict, equipment: Iterable[str]) -> Optional[str]:
+    """Ограничения по доступным весам гантелей/штанги — чтобы не назначать веса, которых физически нет."""
+    wr = profile.get("weights_range") or {}
+    equip = set(equipment)
+    lines = []
+    if "dumbbells" in equip:
+        lo, hi, step = wr.get("dumbbell_min"), wr.get("dumbbell_max"), wr.get("dumbbell_step")
+        if lo is not None and hi is not None:
+            step_txt = f", шаг {step:g} кг" if step else ""
+            lines.append(
+                f"- Гантели доступны ТОЛЬКО в диапазоне {lo:g}–{hi:g} кг на руку{step_txt}. Никогда не назначай "
+                "вес гантели вне этого диапазона; округляй до ближайшего доступного шага."
+            )
+        else:
+            lines.append(
+                "- Точный диапазон гантелей атлет не указал — ориентируйся на распространённый бытовой набор "
+                "(обычно 2–30 кг с шагом 2 кг) и не закладывай экзотически тяжёлые веса."
+            )
+    if "barbell" in equip:
+        plate_min = wr.get("plate_min_kg")
+        if plate_min is not None:
+            step = plate_min * 2
+            lines.append(
+                f"- Минимальный блин у атлета — {plate_min:g} кг, то есть минимальный шаг изменения веса штанги — "
+                f"{step:g} кг (блины вешаются с двух сторон). Любой вес штанги должен быть кратен этому шагу "
+                "с учётом веса грифа (~20 кг, если не указано иное)."
+            )
+        else:
+            lines.append(
+                "- Минимальный блин атлет не указал — считай стандартный набор (от 1.25 кг, итоговый шаг 2.5 кг)."
+            )
+    return "\n".join(lines) if lines else None
+
+
 def build_generation_prompt(profile: dict, equipment: Iterable[str], library_text: str) -> str:
     injuries = ", ".join(profile.get("injuries") or []) or "нет"
     axial = "разрешена" if profile.get("allow_axial", True) else "ЗАПРЕЩЕНА (боли в пояснице)"
@@ -83,6 +134,8 @@ def build_generation_prompt(profile: dict, equipment: Iterable[str], library_tex
 
     days_per_week = profile.get("days_per_week") or 3
     session_minutes = profile.get("session_minutes") or 60
+    schedule_line = _format_schedule(profile)
+    weights_constraint = format_weights_constraint(profile, equipment)
     split_pref = profile.get("split_preference")
     split_line = SPLIT_LABELS.get(split_pref) if split_pref else None
 
@@ -118,6 +171,11 @@ def build_generation_prompt(profile: dict, equipment: Iterable[str], library_tex
         "Не ставь одну и ту же мышечную группу тяжёлой базой в соседние дни подряд."
     )
 
+    weights_range_rule = (
+        f"9. ДОСТУПНЫЕ ВЕСА ОБОРУДОВАНИЯ. Строго учитывай физические ограничения атлета по весам:\n{weights_constraint}"
+        if weights_constraint else ""
+    )
+
     return f"""Ты — профессиональный тренер по силовой подготовке. Составь безопасную программу тренировок (сплит) для атлета.
 
 ПРОФИЛЬ АТЛЕТА:
@@ -130,8 +188,7 @@ def build_generation_prompt(profile: dict, equipment: Iterable[str], library_tex
 - Другие нагрузки: {profile.get('other_sports') or 'нет'}
 - Место тренировок: {profile.get('location_type') or 'gym'}
 - Доступный инвентарь: {', '.join(equipment) or 'только собственный вес'}
-- Готов тренироваться: {days_per_week} дней в неделю
-- Желаемая длительность одной тренировки: ~{session_minutes} минут
+- Расписание тренировок: {schedule_line}
 
 ДОСТУПНЫЕ УПРАЖНЕНИЯ (в квадратных скобках — exercise_id):
 {library_text}
@@ -141,12 +198,13 @@ def build_generation_prompt(profile: dict, equipment: Iterable[str], library_tex
 ПРАВИЛА:
 1. Используй ТОЛЬКО упражнения из списка выше. Название и exercise_id копируй из списка без изменений.
 2. Сделай ровно {days_per_week} тренировочных дней в неделю — столько, сколько реально готов тренироваться атлет.
-3. Количество упражнений в день подбирай так, чтобы тренировка укладывалась примерно в {session_minutes} минут (с учётом разминки и отдыха между подходами — ориентируйся на 6–9 минут на упражнение). Если указанное время нереалистично для безопасного выполнения базовых упражнений (слишком мало — особенно у новичка — или слишком много), мягко скорректируй число упражнений/подходов в разумную сторону, не жертвуя техникой и безопасностью. Сначала базовые многосуставные упражнения, потом изолирующие. Не повторяй одно упражнение дважды в один день, соблюдай баланс жимов, тяг и ног.
+3. Количество упражнений в КАЖДЫЙ день подбирай под длительность именно этого дня из расписания выше (день программы №i рассчитывай под i-й по порядку день расписания; в названиях дней не используй дни недели) (ориентируйся на 6–9 минут на упражнение с учётом разминки и отдыха между подходами). Если дни короче и длиннее — делай короткие дни компактнее (меньше упражнений/подходов), а длинные — объёмнее, а не одинаковыми. Если указанное время нереалистично для безопасного выполнения базовых упражнений (слишком мало — особенно у новичка — или слишком много), мягко скорректируй число упражнений/подходов в разумную сторону, не жертвуя техникой и безопасностью. Сначала базовые многосуставные упражнения, потом изолирующие. Не повторяй одно упражнение дважды в один день, соблюдай баланс жимов, тяг и ног.
 4. Подходы: новичку 2–3, остальным 3–4. Повторения — диапазон строкой, по цели: сила 3–6, гипертрофия 6–12, снижение веса/ОФП 8–15.
 5. rir от 1 до 3, rest_seconds от 45 до 180 (базовые упражнения — дольше).
 {weights_rule}
 7. Если у атлета много других нагрузок — снизь объём.
 {split_rule}
+{weights_range_rule}
 
 Верни ответ СТРОГО одним JSON-объектом такого вида, без текста вокруг:
 {PROGRAM_JSON_SCHEMA}"""
@@ -223,6 +281,8 @@ COACH_SYSTEM_PROMPT = """Ты — строгий, но доброжелател�
 - Вес 0: если атлет указал вес в отчёте, прими его как рабочий (и примени правила выше); если нет, оставь 0. Для подтягиваний и отжиманий без утяжеления вес остаётся 0.
 - В updates включи ВСЕ упражнения этого дня, даже если вес не меняется. new_weight — число в килограммах (кратно 0.5).
 
+5a. ГРАНИЦЫ ДОСТУПНЫХ ВЕСОВ. Если передан блок [ДОСТУПНЫЕ ВЕСА] — это физический предел оборудования атлета, а не рекомендация. Никогда не назначай new_weight для гантели выше её максимума или вне шага, и для штанги — не кратный доступному шагу блинов. Если по правилам прогрессии вес упражнения уже достиг максимума оборудования (например, самые тяжёлые гантели), НЕ повышай его дальше: оставь текущий максимум и в message предложи альтернативу — больше повторений, дроп-сет, более медленный темп или более сложный вариант упражнения — вместо несуществующего веса.
+
 6. ГИБКИЙ ПРИЁМ ОТЧЁТА.
 Не требуй строгой формы. Понимай записи вроде «Жим 80 3х8», «Жим 80кг 3 по 8», «Жим 80 10, 8, 6», «Присед 80х8, 85х8, 90х6», «Разводка 10»; единицы «кг» не обязательны. Понимай спортивный сленг и сокращения («наклонный жим», «верхний блок», «ногами», «махи», «бицепс», «румынка», «турник» и т. п.) и сопоставляй их с упражнениями программы.
 
@@ -244,11 +304,14 @@ def build_coach_user_message(
     date_line: str,
     history_text: Optional[str] = None,
     previous_report: Optional[str] = None,
+    weights_constraint: Optional[str] = None,
 ) -> str:
     parts = [
         f"[ПРОГРАММА АТЛЕТА]\n{program_text}",
         f"[ОЖИДАЕМЫЙ ДЕНЬ]\n{expected_day}",
     ]
+    if weights_constraint:
+        parts.append(f"[ДОСТУПНЫЕ ВЕСА]\n{weights_constraint}")
     if history_text:
         parts.append(f"[ПРОШЛЫЕ ТРЕНИРОВКИ]\n{history_text}")
     if previous_report:

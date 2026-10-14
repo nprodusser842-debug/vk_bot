@@ -60,7 +60,7 @@ def _install_vk_stub_if_missing():
 
 _install_vk_stub_if_missing()
 
-from core import coach, exercises_db, generator, llm  # noqa: E402
+from core import coach, exercises_db, generator, llm, reminders, weights  # noqa: E402
 from db import database as db  # noqa: E402
 from handlers import onboarding, router  # noqa: E402
 
@@ -132,7 +132,7 @@ class ParsersTest(unittest.TestCase):
     def test_all_keyboards_build(self):
         for state in (
             "STEP_GOAL", "STEP_EXPERIENCE", "STEP_INJURIES", "STEP_LOCATION",
-            "STEP_FREQUENCY", "STEP_SESSION_DURATION", "STEP_SPLIT", "STEP_PROGRAM_CHOICE",
+            "STEP_SCHEDULE", "EDIT_SCHEDULE", "STEP_WEIGHTS_RANGE", "STEP_SPLIT", "STEP_PROGRAM_CHOICE",
         ):
             self.assertTrue(onboarding.get_step_keyboard(state, {}))
 
@@ -147,6 +147,36 @@ class ParsersTest(unittest.TestCase):
         self.assertEqual(onboarding.parse_duration("1.5 часа"), 90)
         self.assertIsNone(onboarding.parse_duration("не знаю"))
         self.assertIsNone(onboarding.parse_duration("5"))  # меньше 15 минут — нереалистично
+
+    def test_schedule(self):
+        parse = onboarding.parse_schedule
+        self.assertEqual(parse("Пн 60, Ср 45, Пт 90"), {"days": [0, 2, 4], "minutes_by_day": {0: 60, 2: 45, 4: 90}})
+        # запятые не обязательны, время берётся из куска после каждого дня
+        self.assertEqual(parse("пн 60 ср 45 пт 90")["minutes_by_day"], {0: 60, 2: 45, 4: 90})
+        # одно время на все дни, названное в конце или в начале
+        self.assertEqual(parse("Пн, Ср, Пт по 60 минут")["minutes_by_day"], {0: 60, 2: 60, 4: 60})
+        self.assertEqual(parse("по 45 минут: вт, чт")["minutes_by_day"], {1: 45, 3: 45})
+        self.assertEqual(parse("Пн 90, Ср, Пт по 45")["minutes_by_day"], {0: 90, 2: 45, 4: 45})
+        self.assertEqual(parse("Пн-Пт — 45 мин")["days"], [0, 1, 2, 3, 4])
+        self.assertEqual(parse("в среду и субботу")["days"], [2, 5])
+        self.assertEqual(parse("Пн, Ср")["minutes_by_day"], {0: 60, 2: 60})  # время не названо -> 60
+        # только количество: цифры «дней» не должны смешиваться с минутами
+        self.assertEqual(parse("3 дня в неделю, 60 минут"), {"days": [0, 2, 4], "minutes_by_day": {0: 60, 2: 60, 4: 60}})
+        self.assertEqual(parse("5 дней в неделю по 45")["minutes_by_day"][0], 45)
+        self.assertIsNone(parse("привет"))
+        self.assertIsNone(parse("60"))
+
+    def test_weights_range(self):
+        parse = onboarding.parse_weights_range
+        self.assertEqual(parse("Гантели 4-32 кг, шаг 2, блины от 1,25 кг"),
+                         {"dumbbell_min": 4.0, "dumbbell_max": 32.0, "dumbbell_step": 2.0, "plate_min_kg": 1.25})
+        self.assertEqual(parse("гантели от 2 до 40")["dumbbell_max"], 40.0)
+        self.assertEqual(parse("Стандартный набор ✅"), {})
+        self.assertEqual(parse("не знаю"), {})
+        self.assertIsNone(parse("что-то непонятное"))
+        # спрашивали про один снаряд — ключевое слово не нужно
+        self.assertEqual(parse("2.5-30 шаг 2.5", need_dumbbells=True, need_barbell=False)["dumbbell_step"], 2.5)
+        self.assertEqual(parse("1.25", need_dumbbells=False, need_barbell=True), {"plate_min_kg": 1.25})
 
     def test_split(self):
         self.assertEqual(onboarding.parse_split("Фулбоди (все группы мышц за тренировку)"), "full_body")
@@ -314,6 +344,144 @@ class CoachTest(DbTestCase):
         self.assertIn("120 с" if False else "2 мин", coach.fmt_exercise_line(ex))
 
 
+class WeightsTest(DbTestCase):
+    DUMBBELL = {"dumbbell_min": 4.0, "dumbbell_max": 32.0, "dumbbell_step": 2.0}
+    BARBELL = {"plate_min_kg": 2.5}  # шаг штанги 5 кг (блины с двух сторон)
+
+    def test_snap(self):
+        self.assertEqual(weights.snap_weight(17, "dumbbell", self.DUMBBELL), 16)  # нет 17 — ближайший ряд
+        self.assertEqual(weights.snap_weight(50, "dumbbell", self.DUMBBELL), 32)   # выше максимума нельзя
+        self.assertEqual(weights.snap_weight(82.5, "barbell", {"plate_min_kg": 1.25}), 82.5)
+        self.assertEqual(weights.snap_weight(82.5, "barbell", self.BARBELL), 80)   # 20 + k*5
+        self.assertEqual(weights.snap_weight(82.5, "barbell", {}), 82.5)           # нет данных — как есть
+        self.assertEqual(weights.snap_weight(0, "dumbbell", self.DUMBBELL), 0)
+
+    def test_progression_never_stalls_on_coarse_step_and_stops_at_max(self):
+        bar = {"exercise_id": "bench_press_barbell", "exercise_name": "Жим"}
+        db_ex = {"exercise_id": "bench_press_dumbbells", "exercise_name": "Жим гантелей"}
+        # +2.5 кг при шаге 5 кг: вес должен вырасти до следующего реального, а не «застрять»
+        self.assertEqual(weights.fit_progression(bar, 82.5, 80, self.BARBELL), 85)
+        self.assertEqual(weights.fit_progression(db_ex, 30.5, 28, self.DUMBBELL), 30)
+        # упёрлись в самые тяжёлые гантели — вес не растёт
+        self.assertEqual(weights.fit_progression(db_ex, 34, 32, self.DUMBBELL), 32)
+        # упражнение без снаряда (подтягивания) не трогаем
+        self.assertEqual(weights.fit_progression({"exercise_id": None, "exercise_name": "Подтягивания"}, 7.5, 5, self.DUMBBELL), 7.5)
+        # названия из своей программы атлета определяются по тексту
+        self.assertEqual(weights.exercise_kind({"exercise_id": None, "exercise_name": "Сгибания гантелей"}), "dumbbell")
+
+    def test_generated_program_is_snapped(self):
+        raw = {"title": "P", "days": [{"day_name": "Д1", "exercises": [
+            {"exercise_id": "bench_press_dumbbells", "exercise_name": "Жим гантелей лёжа на скамье", "sets": 3, "reps": "8", "target_weight": 27, "rir": 2, "rest_seconds": 90},
+            {"exercise_id": "bench_press_barbell", "exercise_name": "Жим штанги лёжа на горизонтальной скамье", "sets": 3, "reps": "8", "target_weight": 62, "rir": 2, "rest_seconds": 90},
+        ]}]}
+        prog = generator.normalize_program(raw, {**self.DUMBBELL, **self.BARBELL})
+        self.assertEqual([e["target_weight"] for e in prog["days"][0]["exercises"]], [28.0, 60.0])
+        self.assertEqual(generator.normalize_program(raw)["days"][0]["exercises"][0]["target_weight"], 27.0)
+
+    def test_coach_fits_model_weights_to_athlete_equipment(self):
+        db.get_or_create_user(40)
+        db.finish_onboarding(40, {"goal": "hypertrophy", "weights_range": self.DUMBBELL}, ["bodyweight", "dumbbells"])
+        days = [{"day_name": "День 1", "exercises": [
+            {"exercise_id": "bench_press_dumbbells", "exercise_name": "Жим гантелей", "sets": 3, "reps": "8", "target_weight": 30.0, "rir": 2, "rest_seconds": 90},
+        ]}]
+        db.save_program(40, "Д", "custom", days)
+        result = {"status": "ok", "day_name": "День 1", "message": "ок", "updates": [{"exercise_name": "Жим гантелей", "new_weight": 34}]}
+        with mock.patch.object(llm, "chat_json", return_value=result) as m:
+            reply = coach.process_workout_report(40, "жим 30 3х8", NOW)
+        self.assertIn("32 кг", reply)  # 34 кг гантелей у атлета нет — максимум 32
+        self.assertNotIn("34 кг", reply)
+        self.assertIn("[ДОСТУПНЫЕ ВЕСА]", m.call_args[0][0][1]["content"])  # модель знает ограничение
+
+    def test_generation_prompt_mentions_schedule_and_weights(self):
+        from core import prompt
+        profile = {"training_exp": "intermediate", "training_days": [0, 2, 4], "session_minutes_by_day": {0: 90, 2: 60, 4: 45},
+                   "weights_range": {**self.DUMBBELL, **self.BARBELL}}
+        text = prompt.build_generation_prompt(profile, ["dumbbells", "barbell"], "—")
+        self.assertIn("День 1 программы ↔ Пн, ~90 мин", text)
+        self.assertIn("День 3 программы ↔ Пт, ~45 мин", text)
+        self.assertIn("4–32 кг", text)
+        self.assertIn("2.5 кг", text)
+
+
+class RemindersTest(DbTestCase):
+    MON, SUN = datetime.datetime(2026, 10, 12, 8, 0), datetime.datetime(2026, 10, 11, 20, 0)  # тренировки: Пн, Ср, Пт
+
+    def make(self, uid=50, days=(0, 2, 4)):
+        db.get_or_create_user(uid)
+        db.finish_onboarding(uid, {"goal": "hypertrophy", "training_days": list(days), "days_per_week": len(days),
+                                   "session_minutes": 60, "session_minutes_by_day": {0: 90, 2: 60, 4: 45}}, ["bodyweight"])
+        db.save_program(uid, PROGRAM["title"], "custom", PROGRAM["days"])
+
+    def run_kind(self, fn, when):
+        sent = []
+        count = fn(when, lambda uid, text: sent.append((uid, text)))
+        return count, sent
+
+    def test_morning_and_evening(self):
+        self.make()
+        count, sent = self.run_kind(reminders.send_morning_reminders, self.MON)
+        self.assertEqual(count, 1)
+        self.assertIn("Сегодня тренировка: День 1, около 90 мин", sent[0][1])
+        count, sent = self.run_kind(reminders.send_evening_reminders, self.SUN)  # накануне понедельника
+        self.assertEqual(count, 1)
+        self.assertIn("Завтра тренировка: День 1, около 90 мин", sent[0][1])
+
+    def test_only_on_training_days_and_no_duplicates(self):
+        self.make()
+        tue_morning = datetime.datetime(2026, 10, 13, 8, 0)
+        self.assertEqual(self.run_kind(reminders.send_morning_reminders, tue_morning)[0], 0)  # вторник — не тренировочный
+        self.assertEqual(self.run_kind(reminders.send_morning_reminders, self.MON)[0], 1)
+        self.assertEqual(self.run_kind(reminders.send_morning_reminders, self.MON)[0], 0)     # повторная проверка в тот же день
+        # вечер вторника: завтра среда — тренировка
+        self.assertEqual(self.run_kind(reminders.send_evening_reminders, datetime.datetime(2026, 10, 13, 20, 0))[0], 1)
+
+    def test_morning_skipped_if_already_reported_and_evening_does_not_guess_day(self):
+        self.make()
+        with db.get_connection() as conn:
+            conn.execute("UPDATE users SET last_submission_date = '2026-10-12' WHERE user_id = 50")
+        self.assertEqual(self.run_kind(reminders.send_morning_reminders, self.MON)[0], 0)
+        # вечер понедельника без отчёта за сегодня, сегодня и завтра тренировки (Пн, Вт) -> без названия дня
+        self.make(51, days=(0, 1))
+        _, sent = self.run_kind(reminders.send_evening_reminders, datetime.datetime(2026, 10, 12, 20, 0))
+        text = next(t for uid, t in sent if uid == 51)
+        self.assertNotIn("День", text)
+
+    def test_reminders_off_and_no_schedule_and_no_program(self):
+        self.make(52)
+        self.make(53)
+        db.set_reminders_enabled(53, False)
+        db.get_or_create_user(54)
+        db.finish_onboarding(54, {"goal": "recomp"}, ["bodyweight"])  # старый профиль без расписания
+        db.save_program(54, "x", "custom", PROGRAM["days"])
+        db.get_or_create_user(55)
+        db.finish_onboarding(55, {"goal": "recomp", "training_days": [0]}, ["bodyweight"])  # расписание есть, программы нет
+        _, sent = self.run_kind(reminders.send_morning_reminders, self.MON)
+        self.assertEqual([uid for uid, _ in sent], [52])
+
+    def test_commands_schedule_and_reminders(self):
+        self.make(56)
+        sent = []
+        send = lambda t, k=None: sent.append(t)
+        router.handle_message(56, "/reminders_off", NOW, send)
+        self.assertFalse(db.get_user_profile(56)["reminders_enabled"])
+        router.handle_message(56, "/reminders_on", NOW, send)
+        self.assertTrue(db.get_user_profile(56)["reminders_enabled"])
+        router.handle_message(56, "/schedule", NOW, send)
+        self.assertEqual(db.get_or_create_user(56)["fsm_state"], "EDIT_SCHEDULE")
+        router.handle_message(56, "ерунда", NOW, send)                    # не поняли — остаёмся в шаге
+        self.assertEqual(db.get_or_create_user(56)["fsm_state"], "EDIT_SCHEDULE")
+        router.handle_message(56, "Вт 60, Чт 75", NOW, send)
+        user, profile = db.get_or_create_user(56), db.get_user_profile(56)
+        self.assertEqual(user["fsm_state"], "ACTIVE")
+        self.assertEqual(profile["training_days"], [1, 3])
+        self.assertEqual(profile["session_minutes_by_day"], {1: 60, 3: 75})
+        self.assertIn("/generate да", sent[-1])  # было 3 дня, стало 2 — предлагаем пересобрать программу
+        router.handle_message(56, "/schedule", NOW, send)
+        router.handle_message(56, "отмена", NOW, send)
+        self.assertEqual(db.get_or_create_user(56)["fsm_state"], "ACTIVE")
+        self.assertEqual(db.get_user_profile(56)["training_days"], [1, 3])
+
+
 class DbTest(DbTestCase):
     def test_single_active_program_and_cascade(self):
         self.make_user_with_program()
@@ -350,8 +518,10 @@ class RouterTest(DbTestCase):
             "Привет", "Набор массы (гипертрофия)", "Мужской, 27 лет, 182 см, 84 кг", "Опытный (больше 2 лет)",
             "Жим 80, присед 100, становая 120, подтягивания 10",
             "Все суставы здоровы ✅",
-            "Нет", "Нет", "Тренажерный зал 🏋️", "Все",
-            "5 дней в неделю", "60-90 минут", "Push/Pull/Legs",
+            "Нет", "Тренажерный зал 🏋️", "Все",
+            "Пн 90, Вт 60, Чт 60, Пт 45, Сб 60",
+            "Гантели 4-32 кг, шаг 2, блины от 1.25 кг",
+            "Push/Pull/Legs",
             "Составить мне с нуля 🤖",
         ])
         self.assertTrue(any("Программа готова" in m for m in sent))
@@ -361,13 +531,17 @@ class RouterTest(DbTestCase):
         profile = db.get_user_profile(10)
         self.assertEqual(profile["training_exp"], "advanced")
         self.assertEqual(profile["days_per_week"], 5)
+        self.assertEqual(profile["training_days"], [0, 1, 3, 4, 5])
+        self.assertEqual(profile["session_minutes_by_day"], {0: 90, 1: 60, 3: 60, 4: 45, 5: 60})
+        self.assertEqual(profile["weights_range"]["dumbbell_max"], 32.0)
+        self.assertEqual(profile["weights_range"]["plate_min_kg"], 1.25)
         self.assertEqual(profile["split_preference"], "ppl")
         self.assertEqual(profile["base_lifts"]["bench_press"], 80.0)
 
     def test_custom_program_import(self):
         sent = self.run_flow(11, [
-            "Привет", "Сила (пауэрлифтинг)", "27 лет 182 см 84 кг", "Новичок (до 6 месяцев)", "Все суставы здоровы ✅", "Нет", "Нет",
-            "Дома 🏠", "Нет", "3 дня в неделю", "45-60 минут", "У меня есть своя программа 📋",
+            "Привет", "Сила (пауэрлифтинг)", "27 лет 182 см 84 кг", "Новичок (до 6 месяцев)", "Все суставы здоровы ✅", "Нет",
+            "Дома 🏠", "Нет", "3 дня в неделю, 60 минут", "У меня есть своя программа 📋",
             "День 1:\n- Жим штанги лёжа: 3х8 (80 кг)\n- Присед: 3х8 (90 кг)",
         ])
         self.assertTrue(any("Программа импортирована" in m for m in sent))
@@ -375,7 +549,9 @@ class RouterTest(DbTestCase):
         profile = db.get_user_profile(11)
         self.assertEqual(profile["training_exp"], "beginner")
         self.assertEqual(profile["days_per_week"], 3)
-        self.assertEqual(profile["session_minutes"], 52)
+        self.assertEqual(profile["training_days"], [0, 2, 4])
+        self.assertEqual(profile["session_minutes"], 60)
+        self.assertEqual(profile["weights_range"], {})  # инвентаря нет — вопрос про гантели/блины не задавался
 
     def test_generation_failure_then_text_program(self):
         self.make_user_with_program(12)

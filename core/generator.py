@@ -7,7 +7,7 @@
 import re
 from typing import Any, Optional
 
-from core import exercises_db, llm
+from core import exercises_db, llm, weights
 from core.prompt import CUSTOM_PROGRAM_PROMPT, build_generation_prompt
 from db import database as db
 
@@ -36,8 +36,11 @@ def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, int(round(num))))
 
 
-def normalize_program(raw: Any) -> dict:
-    """Приводит ответ модели к виду, который принимает db.save_program. ValueError — если программы нет."""
+def normalize_program(raw: Any, weights_range: Optional[dict] = None) -> dict:
+    """
+    Приводит ответ модели к виду, который принимает db.save_program. ValueError — если программы нет.
+    weights_range — ряд гантелей/блинов атлета: веса подгоняются под то, что реально можно собрать.
+    """
     if not isinstance(raw, dict):
         raise ValueError("Модель вернула не объект")
     raw_days = raw.get("days")
@@ -64,6 +67,8 @@ def normalize_program(raw: Any) -> dict:
             weight = _first_number(raw_ex.get("target_weight"))
             if weight is None or weight < 0 or weight > 1000:
                 weight = 0.0
+            if weight and weights_range:
+                weight = weights.snap_weight(weight, weights.exercise_kind({"exercise_id": ex_id, "exercise_name": name}), weights_range)
 
             reps = str(raw_ex.get("reps") or "8-12").strip()[:20] or "8-12"
             exercises.append({
@@ -109,7 +114,7 @@ def generate_program_for_user(user_id: int) -> dict:
         {"role": "system", "content": build_generation_prompt(profile, equipment, library_text)},
         {"role": "user", "content": "Составь программу. Ответ — JSON."},
     ]
-    return normalize_program(llm.chat_json(messages, temperature=0.4, max_tokens=5000))
+    return normalize_program(llm.chat_json(messages, temperature=0.4, max_tokens=5000), profile.get("weights_range"))
 
 
 def parse_custom_program(user_id: int, raw_text: str) -> dict:

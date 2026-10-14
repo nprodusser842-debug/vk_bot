@@ -8,8 +8,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from core import docs, exercises_db, llm
-from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message
+from core import docs, exercises_db, llm, weights
+from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message, format_weights_constraint
 from db import database as db
 
 log = logging.getLogger("trainer-bot.coach")
@@ -149,7 +149,12 @@ def _coerce_weight(value: Any) -> Optional[float]:
     return round(w * 2) / 2  # кратно 0.5 кг
 
 
-def _match_updates(day: Dict[str, Any], raw_updates: Any, weights_now: Dict[int, float]) -> Dict[int, float]:
+def _match_updates(
+    day: Dict[str, Any],
+    raw_updates: Any,
+    weights_now: Dict[int, float],
+    weights_range: Optional[Dict[str, Any]] = None,
+) -> Dict[int, float]:
     """Сопоставляет обновления модели с упражнениями дня и отбрасывает неправдоподобные значения."""
     if not isinstance(raw_updates, list):
         return {}
@@ -169,7 +174,10 @@ def _match_updates(day: Dict[str, Any], raw_updates: Any, weights_now: Dict[int,
         if old_w > 0 and new_w > old_w + MAX_WEIGHT_JUMP_KG:
             log.warning("Слишком большой скачок веса %s: %s -> %s, ограничиваю", ex["exercise_name"], old_w, new_w)
             new_w = old_w + MAX_WEIGHT_JUMP_KG
-        updates[ex["id"]] = new_w
+        fitted = weights.fit_progression(ex, new_w, old_w, weights_range)
+        if fitted != new_w:
+            log.info("Вес %s подогнан под оборудование атлета: %s -> %s", ex["exercise_name"], new_w, fitted)
+        updates[ex["id"]] = fitted
     return updates
 
 
@@ -248,6 +256,11 @@ def process_workout_report(
 
     date_line = f"[Дата отправки отчёта: {today}, {DAY_NAMES_RU[now.weekday()]}]"
     history = _history_for_model(user_id, prog["id"], skip_log_id=previous_log["id"] if previous_log else None)
+    profile = db.get_user_profile(user_id)
+    weights_constraint = None
+    if profile:
+        weights_constraint = format_weights_constraint(profile, db.get_user_equipment(user_id))
+
     messages = [
         {"role": "system", "content": COACH_SYSTEM_PROMPT},
         {"role": "user", "content": build_coach_user_message(
@@ -257,6 +270,7 @@ def process_workout_report(
             date_line=date_line,
             history_text=history or None,
             previous_report=previous_log["user_report"] if previous_log else None,
+            weights_constraint=weights_constraint,
         )},
     ]
 
@@ -293,7 +307,10 @@ def process_workout_report(
     weights_before = {**weights_now, **(weights_override or {})} if is_correction else weights_now
 
     # лимит скачка считаем от веса ДО отчёта
-    updates = _spread_to_other_days(prog, day, _match_updates(day, result.get("updates"), weights_before))
+    updates = _spread_to_other_days(
+        prog, day,
+        _match_updates(day, result.get("updates"), weights_before, profile.get("weights_range") if profile else None),
+    )
     weights_final = {**weights_before, **updates}
 
     next_day = _day_by_name(prog, expected_day_name(prog, {"day_name": day["day_name"]}))

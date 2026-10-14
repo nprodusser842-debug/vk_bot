@@ -36,6 +36,9 @@ HELP_TEXT = (
     "/my_program — моя программа и текущие веса\n"
     "/generate — составить новую программу (заменит текущую)\n"
     "/reset — заново пройти анкету\n"
+    "/schedule — изменить дни и длительность тренировок\n"
+    "/reminders_off — выключить напоминания о тренировках\n"
+    "/reminders_on — включить напоминания о тренировках обратно\n"
     "/help — эта подсказка"
 )
 REPORT_HINT = (
@@ -220,6 +223,23 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
             )
         else:
             _generate_program(user_id, now, send, send_file)
+    elif cmd == "/schedule":
+        if db.get_user_profile(user_id) is None:
+            send("Сначала нужна анкета. Напиши /reset и ответь на вопросы.")
+        else:
+            db.update_fsm_state(user_id, "EDIT_SCHEDULE", {})
+            send(onboarding.SCHEDULE_PROMPT, onboarding.get_step_keyboard("EDIT_SCHEDULE", {}))
+    elif cmd in ("/reminders_off", "/reminders_on"):
+        if db.get_user_profile(user_id) is None:
+            send("Сначала нужна анкета. Напиши /reset и ответь на вопросы.")
+        else:
+            enabled = cmd == "/reminders_on"
+            db.set_reminders_enabled(user_id, enabled)
+            send(
+                "🔕 Напоминания о тренировках выключены. Включить обратно — /reminders_on."
+                if not enabled else
+                "🔔 Напоминания о тренировках включены: вечером накануне и утром в день тренировки."
+            )
     else:
         send(HELP_TEXT)
 

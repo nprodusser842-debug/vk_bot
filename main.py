@@ -37,6 +37,7 @@ import vk_api
 from vk_api.longpoll import VkEventType, VkLongPoll
 from vk_api.utils import get_random_id
 
+from core import reminders
 from db import database as db
 from handlers import router
 
@@ -45,6 +46,9 @@ log = logging.getLogger("trainer-bot")
 VK_MESSAGE_LIMIT = 4000  # у VK лимит 4096 символов на сообщение
 WORKERS = int(os.getenv("BOT_WORKERS", "4"))
 TZ = ZoneInfo(os.getenv("BOT_TIMEZONE", "Europe/Moscow"))
+
+# Напоминания: часы рассылки (REMINDER_EVENING_HOUR / REMINDER_MORNING_HOUR) заданы в core/reminders.py
+REMINDER_CHECK_INTERVAL = int(os.getenv("REMINDER_CHECK_INTERVAL_SECONDS", "300"))
 
 
 def setup_logging() -> None:
@@ -112,6 +116,7 @@ class Bot:
         self.executor = ThreadPoolExecutor(max_workers=WORKERS)
         self._docs_denied = False
         self._legacy_longpoll = False  # True — слушаем через пользовательский Long Poll (запасной режим)
+        self._stop_event = threading.Event()
 
     # ---------- отправка ----------
 
@@ -233,6 +238,33 @@ class Bot:
             return
         self.executor.submit(self.process, user_id, text)
 
+    # ---------- напоминания ----------
+
+    def _reminder_loop(self) -> None:
+        """
+        Раз в REMINDER_CHECK_INTERVAL секунд проверяет, не настал ли час рассылки напоминаний.
+        Дедупликация — на уровне БД (db.claim_reminder), поэтому неточное попадание в час
+        (или повторный запуск бота) не приводит к повторной отправке.
+        """
+        sent_hours_today: set = set()
+        last_date = None
+        while not self._stop_event.is_set():
+            try:
+                now = datetime.datetime.now(TZ)
+                if last_date != now.date():
+                    last_date, sent_hours_today = now.date(), set()
+                if now.hour == reminders.EVENING_HOUR and "evening" not in sent_hours_today:
+                    count = reminders.send_evening_reminders(now, self.send)
+                    log.info("Вечерние напоминания отправлены: %d", count)
+                    sent_hours_today.add("evening")
+                if now.hour == reminders.MORNING_HOUR and "morning" not in sent_hours_today:
+                    count = reminders.send_morning_reminders(now, self.send)
+                    log.info("Утренние напоминания отправлены: %d", count)
+                    sent_hours_today.add("morning")
+            except Exception:
+                log.exception("Ошибка в цикле напоминаний")
+            self._stop_event.wait(REMINDER_CHECK_INTERVAL)
+
     # ---------- основной цикл ----------
 
     def _resolve_group_id(self) -> Optional[int]:
@@ -283,6 +315,7 @@ class Bot:
 
     def run(self) -> None:
         log.info("Бот запущен (часовой пояс: %s, потоков: %s)", TZ.key, WORKERS)
+        threading.Thread(target=self._reminder_loop, name="reminders", daemon=True).start()
         group_id = self._resolve_group_id()
         while True:
             try:
