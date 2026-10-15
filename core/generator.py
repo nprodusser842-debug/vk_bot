@@ -4,16 +4,28 @@
 («Свой вес»), подходы диапазоном («3-4») и т. п., а база ожидает числа.
 """
 
+import json
+import logging
 import re
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
-from core import exercises_db, llm, weights
-from core.prompt import CUSTOM_PROGRAM_PROMPT, build_generation_prompt
+from core import balance, exercises_db, llm, weights
+from core.prompt import CUSTOM_PROGRAM_PROMPT, build_adjustment_prompt, build_generation_prompt
 from db import database as db
+
+log = logging.getLogger("trainer-bot.generator")
 
 MAX_DAYS = 7
 MAX_EXERCISES_PER_DAY = 20
 MAX_CUSTOM_PROGRAM_CHARS = 6000
+MAX_OVERVIEW_CHARS = 2500
+MAX_ADJUSTMENT_CHARS = 700
+
+
+def _strip_markdown(value: Any) -> str:
+    """Текст от модели без Markdown-разметки (VK и Word её не рендерят)."""
+    text = re.sub(r"\*\*|__|`", "", str(value or ""))
+    return re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text).strip()
 
 
 def _first_number(value: Any) -> Optional[float]:
@@ -95,11 +107,31 @@ def normalize_program(raw: Any, weights_range: Optional[dict] = None) -> dict:
             day["day_name"] = f"{day['day_name']} ({seen[key]})"
 
     title = str(raw.get("title") or "Моя программа").strip()[:100] or "Моя программа"
-    return {"title": title, "days": days}
+    overview = _strip_markdown(raw.get("overview"))[:MAX_OVERVIEW_CHARS]
+    return {"title": title, "days": days, "overview": overview or None}
+
+
+def _balance_feedback(issues: list) -> str:
+    return (
+        "Проверка программы нашла перекосы:\n- " + "\n- ".join(issues) + "\n\n"
+        "Исправь программу: сохрани число дней, длительность дней, формат сплита и уже подходящие упражнения, "
+        "но устрани эти перекосы (замени/добавь упражнения, перераспредели подходы), по-прежнему укладываясь во время "
+        "каждого дня. Верни ПОЛНУЮ исправленную программу в том же JSON-формате, включая поле overview."
+    )
+
+
+def _check_balance(prog: dict, profile: dict, equipment: list) -> list:
+    available = balance.available_buckets_for(equipment, profile["injuries"], profile["allow_axial"])
+    return balance.analyze(
+        prog, profile.get("muscle_focus"), profile.get("muscle_skip"), available_buckets=available
+    )["issues"]
 
 
 def generate_program_for_user(user_id: int) -> dict:
-    """Составляет программу под профиль и инвентарь пользователя. Бросает ValueError / llm.LLMError."""
+    """
+    Составляет программу под профиль и инвентарь пользователя. Бросает ValueError / llm.LLMError.
+    Если в программе есть перекос по группам мышц, модель получает список проблем и один раз исправляет программу.
+    """
     profile = db.get_user_profile(user_id)
     if profile is None:
         raise ValueError("Профиль пользователя не найден — анкета не завершена")
@@ -114,7 +146,108 @@ def generate_program_for_user(user_id: int) -> dict:
         {"role": "system", "content": build_generation_prompt(profile, equipment, library_text)},
         {"role": "user", "content": "Составь программу. Ответ — JSON."},
     ]
-    return normalize_program(llm.chat_json(messages, temperature=0.4, max_tokens=5000), profile.get("weights_range"))
+    weights_range = profile.get("weights_range")
+    raw = llm.chat_json(messages, temperature=0.4, max_tokens=5000)
+    prog = normalize_program(raw, weights_range)
+
+    issues = _check_balance(prog, profile, equipment)
+    if issues:
+        log.info("Перекосы в программе пользователя %s: %s — прошу модель исправить", user_id, issues)
+        retry_messages = messages + [
+            {"role": "assistant", "content": json.dumps(raw, ensure_ascii=False)},
+            {"role": "user", "content": _balance_feedback(issues)},
+        ]
+        try:
+            fixed = normalize_program(llm.chat_json(retry_messages, temperature=0.3, max_tokens=5000), weights_range)
+            if len(_check_balance(fixed, profile, equipment)) < len(issues):
+                prog = fixed
+        except (llm.LLMError, ValueError) as exc:  # исправление не вышло — остаёмся с первой версией
+            log.warning("Исправление перекоса не удалось: %s", exc)
+    return prog
+
+
+def _program_json_for_model(prog: Dict[str, Any]) -> str:
+    days = [
+        {
+            "day_name": d["day_name"],
+            "exercises": [
+                {
+                    "exercise_id": ex.get("exercise_id"),
+                    "exercise_name": ex["exercise_name"],
+                    "sets": ex["sets"],
+                    "reps": ex["reps"],
+                    "target_weight": ex["target_weight"],
+                    "rir": ex.get("rir"),
+                    "rest_seconds": ex.get("rest_seconds"),
+                }
+                for ex in d["exercises"]
+            ],
+        }
+        for d in prog["days"]
+    ]
+    return json.dumps({"title": prog["title"], "days": days}, ensure_ascii=False, indent=1)
+
+
+def _ex_key(ex: Dict[str, Any]) -> str:
+    return re.sub(r"\s+", " ", (ex.get("exercise_name") or "").lower().replace("ё", "е")).strip()
+
+
+def adjust_program(user_id: int, request: str) -> Dict[str, Any]:
+    """
+    Правка активной программы по пожеланию атлета. Возвращает
+    {"status": "applied"|"partial"|"declined"|"unclear", "message": str, "program": dict | None}.
+    program (нормализованная, с прежними названиями дней и текущими весами) есть только при applied/partial.
+    Бросает ValueError / llm.LLMError.
+    """
+    profile = db.get_user_profile(user_id)
+    current = db.get_active_program(user_id)
+    if profile is None or current is None:
+        raise ValueError("Нет профиля или активной программы")
+    equipment = db.get_user_equipment(user_id)
+    library_text = exercises_db.format_library_summary_for_prompt(
+        available_equipment=equipment, injuries=profile["injuries"], allow_axial=profile["allow_axial"]
+    )
+    request = request.strip()[:MAX_ADJUSTMENT_CHARS]
+    messages = [
+        {"role": "system", "content": build_adjustment_prompt(
+            profile, equipment, library_text, _program_json_for_model(current), request)},
+        {"role": "user", "content": f"Пожелание атлета: {request}\nОтвет — JSON."},
+    ]
+    raw = llm.chat_json(messages, temperature=0.3, max_tokens=5000)
+
+    status = str(raw.get("status") or "").strip().lower()
+    message = _strip_markdown(raw.get("message"))
+    if status in ("declined", "unclear"):
+        return {"status": status, "message": message or "Не получилось применить это пожелание. Опиши, пожалуйста, подробнее.", "program": None}
+    if status not in ("applied", "partial"):
+        raise ValueError(f"Неожиданный status от модели: {status!r}")
+
+    raw.setdefault("title", current["title"])
+    prog = normalize_program(raw, profile.get("weights_range"))
+    if len(prog["days"]) != len(current["days"]):
+        return {
+            "status": "declined",
+            "message": "Число тренировочных дней в программе я менять не могу — оно задаётся расписанием. "
+                       "Чтобы изменить его, пришли /schedule, а потом пересобери программу: /generate да.",
+            "program": None,
+        }
+
+    # Дни — на тех же местах и с теми же названиями (по ним ведётся цикл тренировок и история отчётов);
+    # у упражнений, которые остались в программе, сохраняется текущий рабочий вес.
+    old_weights: Dict[str, Dict[str, float]] = {
+        d["day_name"]: {_ex_key(ex): ex["target_weight"] for ex in d["exercises"]} for d in current["days"]
+    }
+    all_weights = {k: w for d in old_weights.values() for k, w in d.items()}
+    for new_day, old_day in zip(prog["days"], current["days"]):
+        new_day["day_name"] = old_day["day_name"]
+        for ex in new_day["exercises"]:
+            key = _ex_key(ex)
+            if key in old_weights[old_day["day_name"]]:
+                ex["target_weight"] = old_weights[old_day["day_name"]][key]
+            elif key in all_weights:
+                ex["target_weight"] = all_weights[key]
+    prog["overview"] = prog["overview"] or current.get("overview")
+    return {"status": status, "message": message or "Готово, программа обновлена.", "program": prog}
 
 
 def parse_custom_program(user_id: int, raw_text: str) -> dict:

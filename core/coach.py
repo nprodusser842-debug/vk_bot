@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from core import docs, exercises_db, llm, weights
+from core import balance, docs, exercises_db, llm, weights
 from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message, format_weights_constraint
 from db import database as db
 
@@ -61,7 +61,19 @@ def fmt_exercise_line(ex: Dict[str, Any], weight: Optional[float] = None) -> str
     return f"{name} | {w} | {sets_reps} | отдых {rest} | RIR {rir}"
 
 
+PLAN_IN_FILE_HINT = "📎 План на следующую тренировку — в файле ниже."
 DOC_FOOTER = "Для гантелей вес указан на одну гантель. Подробности и отчёты — в чате с тренером."
+
+
+def program_intro(prog: Dict[str, Any]) -> List[Tuple[str, List[str]]]:
+    """Вводные блоки Word-файла: обзор программы («почему такая») и охват мышц за неделю."""
+    intro: List[Tuple[str, List[str]]] = []
+    if prog.get("overview"):
+        intro.append(("Обзор программы", [p.strip() for p in prog["overview"].split("\n") if p.strip()]))
+    lines = balance.report_lines(prog)
+    if lines:
+        intro.append(("Охват мышц за неделю", lines))
+    return intro
 
 
 def program_document(prog: Dict[str, Any]) -> Dict[str, Any]:
@@ -71,7 +83,19 @@ def program_document(prog: Dict[str, Any]) -> Dict[str, Any]:
         "title": prog["title"],
         "sections": [(d["day_name"], [exercise_cells(ex) for ex in d["exercises"]]) for d in prog["days"]],
         "footer": DOC_FOOTER,
+        "intro": program_intro(prog),
     }
+
+
+def program_review_text(prog: Dict[str, Any]) -> str:
+    """Обзор программы для сообщения: объяснение от тренера + реальный охват мышц, посчитанный кодом."""
+    parts = []
+    if prog.get("overview"):
+        parts.append(f"📌 Почему такая программа\n{prog['overview']}")
+    lines = balance.report_lines(prog)
+    if lines:
+        parts.append("📊 Охват мышц за неделю\n" + "\n".join(f"• {line}" for line in lines))
+    return "\n\n".join(parts)
 
 
 def format_program_for_view(prog: Optional[Dict[str, Any]]) -> str:
@@ -210,6 +234,8 @@ def _plan_document(title: str, day: Dict[str, Any], weights: Dict[int, float]) -
         "title": f"{title} — {day['day_name']}",
         "sections": [(day["day_name"], [exercise_cells(ex, weights.get(ex["id"])) for ex in day["exercises"]])],
         "footer": DOC_FOOTER,
+        # если Word-файл не удастся отправить, план уйдёт текстом — иначе атлет останется без плана
+        "fallback_text": _plan_text(title, day, weights),
     }
 
 
@@ -289,10 +315,11 @@ def process_workout_report(
         # Пропуск тренировки: ничего не записываем, цикл дней не сдвигается, веса прежние
         current = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
         upcoming = _day_by_name(prog, expected)
-        plan = _plan_text("Ближайшая тренировка", upcoming, current)
+        message = message or "Принято, пропуск без упрёков. Главное — вернуться в режим."
         if doc_out is not None:
             doc_out.append(_plan_document("Ближайшая тренировка", upcoming, current))
-        return f"{message or 'Принято, пропуск без упрёков. Главное — вернуться в режим.'}\n\n{plan}"
+            return f"{message}\n\n{PLAN_IN_FILE_HINT}"
+        return f"{message}\n\n{_plan_text('Ближайшая тренировка', upcoming, current)}"
     if status != "ok":
         log.error("Неожиданный status от модели: %r", status)
         return LLM_FAIL_TEXT
@@ -314,7 +341,11 @@ def process_workout_report(
     weights_final = {**weights_before, **updates}
 
     next_day = _day_by_name(prog, expected_day_name(prog, {"day_name": day["day_name"]}))
-    reply = f"{message}\n\n{_plan_text('План на следующую тренировку', next_day, weights_final)}"
+    # План следующей тренировки — только в Word-файле; в тексте он нужен лишь если файл отправить некому (doc_out нет)
+    if doc_out is not None:
+        reply = f"{message}\n\n{PLAN_IN_FILE_HINT}"
+    else:
+        reply = f"{message}\n\n{_plan_text('План на следующую тренировку', next_day, weights_final)}"
 
     saved = db.apply_report(
         user_id=user_id,

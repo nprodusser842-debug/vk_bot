@@ -31,10 +31,13 @@ HELP_TEXT = (
     "• После тренировки пришли отчёт: упражнения и веса, например «Жим 80 3х8, присед 90 3х6» "
     "или «Всё по плану». Я проверю отчёт и пересчитаю веса на следующую тренировку.\n"
     "• Если пропустил тренировку — так и напиши.\n"
-    "• Ошиблся в отчёте — напиши «Исправление: ...» и что именно поправить.\n\n"
+    "• Ошиблся в отчёте — напиши «Исправление: ...» и что именно поправить.\n"
+    "• Хочешь изменить программу — напиши «Правка: ...», например «Правка: больше упражнений на плечи» "
+    "или «Правка: замени становую на что-то полегче». Учту, если это безопасно и не нарушит баланс.\n\n"
     "Команды:\n"
     "/my_program — моя программа и текущие веса\n"
     "/generate — составить новую программу (заменит текущую)\n"
+    "/adjust — пожелание по корректировке программы (или просто «Правка: ...»)\n"
     "/reset — заново пройти анкету\n"
     "/schedule — изменить дни и длительность тренировок\n"
     "/reminders_off — выключить напоминания о тренировках\n"
@@ -52,6 +55,17 @@ GENERATION_FAIL_TEXT = (
 CUSTOM_FAIL_TEXT = (
     "⚠️ Не смог разобрать твою программу. Пришли её ещё раз одним сообщением: "
     "по строке на упражнение, с подходами, повторениями и весом. Или напиши /generate — составлю программу сам."
+)
+ADJUST_FAIL_TEXT = (
+    "⚠️ Не получилось внести правку (сервис временно недоступен или пожелание не удалось разобрать). "
+    "Программа осталась прежней. Попробуй ещё раз через минуту, сформулировав пожелание иначе."
+)
+ADJUST_HINT = (
+    "Напиши, что изменить в программе, например:\n"
+    "• «Правка: больше упражнений на плечи»\n"
+    "• «Правка: убери жим стоя, болит плечо»\n"
+    "• «Правка: сделай тренировки короче»\n"
+    "Я учту пожелание, если оно безопасно, укладывается во время и не ломает баланс мышц."
 )
 DAILY_LIMIT_TEXT = "На сегодня лимит обращений к тренеру исчерпан. Попробуй завтра."
 GENERIC_ERROR_TEXT = "⚠️ Что-то пошло не так на моей стороне. Попробуй ещё раз через минуту."
@@ -109,6 +123,28 @@ def clean_markdown(text: str) -> str:
     return text.strip()
 
 
+ADJUST_PREFIX_RE = re.compile(
+    r"^\s*(?:правк\w*|пожелани\w*|корректировк\w*|скорректируй\w*|измени\w*)\s*[:\-—]\s*(.*)$", re.IGNORECASE | re.DOTALL
+)
+ADJUST_WORDS_RE = re.compile(
+    r"добав|убер|убра|замен|поменя|измен|хочу|хотел|больше|меньше|исключ|пожелан|подправ|вместо|акцент|упор|"
+    r"корректир|слишком|многовато|маловато"
+)
+REPORT_WORDS_RE = re.compile(r"по плану|пропуст|пропущ|пропуск|выполнил|сделал|исправлен")
+
+
+def extract_adjustment(text: str) -> Optional[str]:
+    """Текст пожелания, если сообщение начинается с «Правка:» (и синонимов); пустая строка — префикс без пожелания."""
+    m = ADJUST_PREFIX_RE.match(text or "")
+    return m.group(1).strip() if m else None
+
+
+def looks_like_adjustment(text: str) -> bool:
+    """Пожелание без префикса — разрешаем только до первой тренировки и только если текст не похож на отчёт."""
+    low = text.lower().replace("ё", "е")
+    return bool(ADJUST_WORDS_RE.search(low)) and not REPORT_WORDS_RE.search(low) and len(re.findall(r"\d+", low)) <= 1
+
+
 def looks_like_report(text: str) -> bool:
     low = text.lower().replace("ё", "е")
     return bool(re.search(r"\d", low) or re.search(r"план|пропуск|пропуст|пропущ|исправлен", low))
@@ -122,12 +158,13 @@ def _deliver_doc(doc: Optional[dict], send_file: SendFile, send: Send, fallback_
     """
     if not doc:
         return
+    fallback_text = fallback_text or doc.get("fallback_text")
     if send_file is None:
         if fallback_text:
             send(fallback_text)
         return
     try:
-        data = docs.build_docx(doc["title"], doc["sections"], doc.get("footer"))
+        data = docs.build_docx(doc["title"], doc["sections"], doc.get("footer"), doc.get("intro"))
     except Exception:
         log.exception("Не удалось собрать Word-файл")
         if fallback_text:
@@ -152,17 +189,53 @@ def _generate_program(user_id: int, now: datetime.datetime, send: Send, send_fil
     send("⏳ Составляю программу под твой профиль, это займёт до минуты…")
     try:
         prog = generator.generate_program_for_user(user_id)
-        db.save_program(user_id, prog["title"], "ai_generated", prog["days"])
+        db.save_program(user_id, prog["title"], "ai_generated", prog["days"], overview=prog.get("overview"))
     except (llm.LLMError, ValueError) as exc:
         log.error("Генерация программы для %s не удалась: %s", user_id, exc)
         send(GENERATION_FAIL_TEXT)
         return
     saved = db.get_active_program(user_id)
+    review = coach.program_review_text(saved)
     send(
         "✅ Программа готова! Файл с ней отправляю следующим сообщением.\n\n"
-        "Рабочие веса мы подберём по твоим первым отчётам: после тренировки пришли, что и с каким весом ты сделал. "
+        + (f"{review}\n\n" if review else "")
+        + "Рабочие веса мы подберём по твоим первым отчётам: после тренировки пришли, что и с каким весом ты сделал.\n\n"
+        "Хочешь что-то поменять в программе — напиши «Правка: ...», например «Правка: больше внимания плечам». "
         "Подсказка по командам — /help."
     )
+    _deliver_doc(
+        coach.program_document(saved), send_file, send,
+        fallback_text=coach.format_program_for_view(saved),
+    )
+
+
+def _adjust_program(user_id: int, request: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
+    """Правка активной программы по пожеланию атлета (с учётом здравого смысла — см. build_adjustment_prompt)."""
+    if not request:
+        send(ADJUST_HINT)
+        return
+    if db.get_user_profile(user_id) is None or db.get_active_program(user_id) is None:
+        send(coach.NO_PROGRAM_TEXT)
+        return
+    if not _take_llm_slot(user_id, now.date().isoformat()):
+        send(DAILY_LIMIT_TEXT)
+        return
+    send("⏳ Смотрю, как это вписать в программу…")
+    try:
+        result = generator.adjust_program(user_id, request)
+        prog = result["program"]
+        if prog is not None:
+            current = db.get_active_program(user_id)
+            db.update_program_content(current["id"], prog["title"], prog["days"], prog.get("overview"))
+    except (llm.LLMError, ValueError) as exc:
+        log.error("Правка программы пользователя %s не удалась: %s", user_id, exc)
+        send(ADJUST_FAIL_TEXT)
+        return
+    if prog is None:
+        send(result["message"])
+        return
+    saved = db.get_active_program(user_id)
+    send(f"{result['message']}\n\n📎 Обновлённая программа — в файле ниже. Текущие рабочие веса сохранены.")
     _deliver_doc(
         coach.program_document(saved), send_file, send,
         fallback_text=coach.format_program_for_view(saved),
@@ -209,9 +282,11 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
 
     if cmd == "/my_program":
         prog = db.get_active_program(user_id)
-        send(coach.format_program_for_view(prog))
         if prog:
-            _deliver_doc(coach.program_document(prog), send_file, send)
+            # программа — в Word-файле; текстом она уходит, только если файл отправить не удалось
+            _deliver_doc(coach.program_document(prog), send_file, send, fallback_text=coach.format_program_for_view(prog))
+        else:
+            send(coach.NO_PROGRAM_TEXT)
     elif cmd == "/generate":
         prog = db.get_active_program(user_id)
         if db.get_user_profile(user_id) is None:
@@ -223,6 +298,8 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
             )
         else:
             _generate_program(user_id, now, send, send_file)
+    elif cmd == "/adjust":
+        _adjust_program(user_id, text[len("/adjust"):].strip(), now, send, send_file)
     elif cmd == "/schedule":
         if db.get_user_profile(user_id) is None:
             send("Сначала нужна анкета. Напиши /reset и ответь на вопросы.")
@@ -279,7 +356,17 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
             send(coach.NO_PROGRAM_TEXT)
         return
 
-    # 4. Отчёт о тренировке
+    # 4. Пожелание по корректировке программы: «Правка: ...»; до первой тренировки — и без префикса
+    request = extract_adjustment(text)
+    if request is None and looks_like_adjustment(text):
+        prog = db.get_active_program(user_id)
+        if prog and db.get_last_log(user_id, program_id=prog["id"]) is None:
+            request = text
+    if request is not None:
+        _adjust_program(user_id, request, now, send, send_file)
+        return
+
+    # 5. Отчёт о тренировке
     if not text:
         send("Пришли отчёт текстом: что и с какими весами ты сделал.")
         return

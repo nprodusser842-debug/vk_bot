@@ -60,7 +60,7 @@ def _install_vk_stub_if_missing():
 
 _install_vk_stub_if_missing()
 
-from core import coach, exercises_db, generator, llm, reminders, weights  # noqa: E402
+from core import balance, coach, exercises_db, generator, llm, reminders, weights  # noqa: E402
 from db import database as db  # noqa: E402
 from handlers import onboarding, router  # noqa: E402
 
@@ -523,8 +523,10 @@ class RouterTest(DbTestCase):
             "Гантели 4-32 кг, шаг 2, блины от 1.25 кг",
             "Push/Pull/Legs",
             "Составить мне с нуля 🤖",
+            "Упор на спину и плечи, ноги не люблю",
         ])
         self.assertTrue(any("Программа готова" in m for m in sent))
+        self.assertTrue(any("предпочтения по группам мышц" in m for m in sent))
         self.assertEqual(db.get_or_create_user(10)["fsm_state"], "ACTIVE")
         self.assertEqual(db.get_active_program(10)["source_type"], "ai_generated")
         self.assertIn("barbell", db.get_user_equipment(10))
@@ -537,6 +539,9 @@ class RouterTest(DbTestCase):
         self.assertEqual(profile["weights_range"]["plate_min_kg"], 1.25)
         self.assertEqual(profile["split_preference"], "ppl")
         self.assertEqual(profile["base_lifts"]["bench_press"], 80.0)
+        self.assertEqual(profile["muscle_focus"], ["back", "shoulders"])
+        self.assertEqual(profile["muscle_skip"], ["legs"])
+        self.assertEqual(profile["raw_muscle_prefs"], "Упор на спину и плечи, ноги не люблю")
 
     def test_custom_program_import(self):
         sent = self.run_flow(11, [
@@ -831,6 +836,316 @@ class DocsTest(DbTestCase):
         self.assertEqual(Upload.calls, 3)
         self.assertFalse(bot._docs_denied)
         self.assertIn("Word-файл", sent[0]["message"])
+
+
+# ======================================================================
+# Правки: приоритеты мышц, баланс, обзор, «Правка:», план только в файле
+# ======================================================================
+
+ALL_EQUIPMENT = ["bodyweight", *sorted(onboarding.ALL_EQUIPMENT_TAGS)]
+
+
+def _ex(ex_id, sets=3, weight=0.0):
+    lib = exercises_db.EXERCISES_BY_ID[ex_id]
+    return {"exercise_id": ex_id, "exercise_name": lib["name"], "sets": sets, "reps": "8-12",
+            "target_weight": weight, "rir": 2, "rest_seconds": 90}
+
+
+BALANCED_DAYS = [
+    {"day_name": "День 1", "exercises": [
+        _ex("bench_press_barbell", 3, 60), _ex("barbell_row", 3, 50), _ex("back_squat", 3, 70),
+        _ex("lateral_raises_dumbbells"), _ex("biceps_curl_dumbbells"), _ex("plank")]},
+    {"day_name": "День 2", "exercises": [
+        _ex("overhead_press_barbell", 3, 40), _ex("lat_pulldown", 3, 50), _ex("romanian_deadlift_barbell", 3, 60),
+        _ex("incline_dumbbell_press"), _ex("rear_delt_dumbbell_fly"), _ex("triceps_pushdown_cable")]},
+    {"day_name": "День 3", "exercises": [
+        _ex("incline_barbell_press", 3, 50), _ex("seated_cable_row", 3, 50), _ex("leg_press", 3, 100),
+        _ex("leg_curl_machine"), _ex("pullups"), _ex("hammer_curls_dumbbells")]},
+]
+NO_LEGS_DAYS = [
+    {"day_name": "День 1", "exercises": [_ex("bench_press_barbell", 4), _ex("overhead_press_barbell", 4), _ex("dips_chest", 4)]},
+    {"day_name": "День 2", "exercises": [_ex("incline_dumbbell_press", 4), _ex("lateral_raises_dumbbells", 4), _ex("lat_pulldown", 3)]},
+]
+
+
+class MusclePrefsParserTest(unittest.TestCase):
+    def test_focus_and_skip(self):
+        parse = onboarding.parse_muscle_prefs
+        self.assertEqual(parse("Упор на спину и плечи, ноги не люблю"), {"focus": ["back", "shoulders"], "skip": ["legs"]})
+        self.assertEqual(parse("упор на спину и ноги не хочу"), {"focus": ["back"], "skip": ["legs"]})
+        self.assertEqual(parse("руки и пресс, но без ног"), {"focus": ["arms", "core"], "skip": ["legs"]})
+        self.assertEqual(parse("бицепс бедра отстаёт"), {"focus": ["legs"], "skip": []})  # это ноги, не руки
+
+    def test_no_preferences_and_garbage(self):
+        parse = onboarding.parse_muscle_prefs
+        self.assertEqual(parse(onboarding.NO_MUSCLE_PREFS_LABEL), {"focus": [], "skip": []})
+        self.assertEqual(parse("не знаю"), {"focus": [], "skip": []})
+        self.assertIsNone(parse("привет как дела"))
+
+    def test_keyboard_builds(self):
+        self.assertTrue(onboarding.get_step_keyboard("STEP_MUSCLE_PREFS", {}))
+
+
+class MusclePrefsFlowTest(DbTestCase):
+    COMMON = ["Привет", "Набор массы (гипертрофия)", "Мужской, 27 лет, 182 см, 84 кг"]
+
+    def run_flow(self, uid, texts):
+        sent = []
+        with mock.patch.object(llm, "chat_json", return_value={"title": "AI", "days": BALANCED_DAYS}):
+            for t in texts:
+                router.handle_message(uid, t, NOW, lambda text, keyboard=None: sent.append(text))
+        return sent
+
+    def test_beginner_is_not_asked(self):
+        sent = self.run_flow(40, self.COMMON + [
+            "Новичок (до 6 месяцев)", "Все суставы здоровы ✅", "Нет", "Тренажерный зал 🏋️", "Нет",
+            "3 дня в неделю, 60 минут", "Составить мне с нуля 🤖"])
+        self.assertFalse(any("предпочтения по группам мышц" in m for m in sent))
+        self.assertTrue(any("Программа готова" in m for m in sent))
+        self.assertEqual(db.get_user_profile(40)["muscle_focus"], [])
+
+    def test_intermediate_is_asked_and_can_decline(self):
+        sent = self.run_flow(41, self.COMMON + [
+            "Средний (от 6 месяцев до 2 лет)", "Жим 60", "Все суставы здоровы ✅", "Нет", "Тренажерный зал 🏋️", "Нет",
+            "3 дня в неделю, 60 минут", "Составить мне с нуля 🤖"])
+        self.assertTrue(sent[-1].startswith("💪 Есть ли предпочтения"))
+        self.assertEqual(db.get_or_create_user(41)["fsm_state"], "STEP_MUSCLE_PREFS")
+        self.assertIsNone(db.get_active_program(41))  # до ответа программа не генерируется
+        sent = self.run_flow(41, ["непонятно что", onboarding.NO_MUSCLE_PREFS_LABEL])
+        self.assertIn("Не понял", sent[0])
+        self.assertTrue(any("Программа готова" in m for m in sent))
+        profile = db.get_user_profile(41)
+        self.assertEqual((profile["muscle_focus"], profile["muscle_skip"], profile["raw_muscle_prefs"]), ([], [], None))
+
+    def test_prompt_contains_preferences_balance_and_overview_rules(self):
+        from core import prompt
+        profile = {"training_exp": "advanced", "muscle_focus": ["back"], "muscle_skip": ["legs"], "raw_muscle_prefs": "упор на спину"}
+        text = prompt.build_generation_prompt(profile, ["barbell"], "—")
+        self.assertIn("Приоритетные группы мышц (сделать упор): спина", text)
+        self.assertIn("качать не хочет: ноги и ягодицы", text)
+        self.assertIn("БАЛАНС ПРОГРАММЫ", text)
+        self.assertIn('"overview"', text)
+        plain = prompt.build_generation_prompt({"training_exp": "beginner"}, ["barbell"], "—")
+        self.assertNotIn("Приоритетные группы", plain)
+        self.assertIn("БАЛАНС ПРОГРАММЫ", plain)
+
+
+class BalanceTest(unittest.TestCase):
+    def test_balanced_program_has_no_issues(self):
+        stats = balance.analyze({"days": BALANCED_DAYS})
+        self.assertEqual(stats["issues"], [])
+        self.assertTrue(all(stats["sets"][b] > 0 for b in balance.BUCKET_LABELS))
+        self.assertEqual(stats["days"]["chest"], 3)
+
+    def test_missing_legs_and_push_pull_skew_are_found(self):
+        issues = " | ".join(balance.analyze({"days": NO_LEGS_DAYS})["issues"])
+        self.assertIn("Квадрицепсы", issues)
+        self.assertIn("Бицепс бедра", issues)
+        self.assertIn("перекос в жимы", issues)
+
+    def test_skipped_group_is_not_required(self):
+        issues = balance.analyze({"days": NO_LEGS_DAYS}, skip=["legs"])["issues"]
+        self.assertFalse(any("Квадрицепсы" in i or "Бицепс бедра" in i for i in issues))
+
+    def test_unavailable_group_is_not_required(self):
+        avail = balance.available_buckets_for(["bodyweight", "barbell", "flat_bench"], [], True)
+        self.assertIn("chest", avail)
+        self.assertIn("core", avail)  # планка / скручивания — с собственным весом
+        issues = balance.analyze({"days": BALANCED_DAYS}, available_buckets={"chest", "back"})["issues"]
+        self.assertEqual(issues, [])
+
+    def test_report_lines(self):
+        lines = balance.report_lines({"days": BALANCED_DAYS})
+        self.assertTrue(any(l.startswith("Грудь — 9 подх., 3 дня") for l in lines))
+        self.assertEqual(len(lines), len(balance.BUCKET_LABELS))
+
+
+class GenerationReviewTest(DbTestCase):
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(50)
+        db.finish_onboarding(50, {"goal": "hypertrophy", "age": 25, "height": 180, "weight": 80, "sex": "male",
+                                  "training_exp": "intermediate", "muscle_focus": ["back"]}, ALL_EQUIPMENT)
+
+    def test_unbalanced_program_is_sent_back_once_and_better_version_wins(self):
+        first = {"title": "Перекос", "days": NO_LEGS_DAYS}
+        fixed = {"title": "Баланс", "overview": "Три дня фулбоди.", "days": BALANCED_DAYS}
+        with mock.patch.object(llm, "chat_json", side_effect=[first, fixed]) as m:
+            prog = generator.generate_program_for_user(50)
+        self.assertEqual(m.call_count, 2)
+        self.assertEqual(prog["title"], "Баланс")
+        retry_messages = m.call_args_list[1].args[0]
+        self.assertIn("перекос", retry_messages[-1]["content"])
+        self.assertEqual(retry_messages[-2]["role"], "assistant")
+
+    def test_balanced_program_is_not_retried(self):
+        with mock.patch.object(llm, "chat_json", return_value={"title": "Ок", "overview": "x", "days": BALANCED_DAYS}) as m:
+            generator.generate_program_for_user(50)
+        self.assertEqual(m.call_count, 1)
+
+    def test_failed_or_worse_retry_keeps_first_version(self):
+        first = {"title": "Перекос", "days": NO_LEGS_DAYS}
+        with mock.patch.object(llm, "chat_json", side_effect=[first, llm.LLMError("down")]):
+            self.assertEqual(generator.generate_program_for_user(50)["title"], "Перекос")
+        with mock.patch.object(llm, "chat_json", side_effect=[first, {"title": "Хуже", "days": NO_LEGS_DAYS[:1]}]):
+            self.assertEqual(generator.generate_program_for_user(50)["title"], "Перекос")
+
+    def test_overview_is_cleaned_saved_and_shown(self):
+        raw = {"title": "AI", "overview": "**Фулбоди** на 3 дня.\n## Почему так", "days": BALANCED_DAYS}
+        texts, files = [], []
+        with mock.patch.object(llm, "chat_json", return_value=raw):
+            router.handle_message(50, "/generate", NOW, lambda t, k=None: texts.append(t), lambda n, d: files.append((n, d)))
+        saved = db.get_active_program(50)
+        self.assertEqual(saved["overview"], "Фулбоди на 3 дня.\nПочему так")
+        first = texts[1] if texts[0].startswith("⏳") else texts[0]
+        self.assertIn("Почему такая программа", first)
+        self.assertIn("Фулбоди на 3 дня", first)
+        self.assertIn("Грудь — 9 подх., 3 дня в неделю", first)  # цифры посчитал код
+        self.assertIn("Правка:", first)
+        self.assertEqual(len(files), 1)
+        from docx import Document
+        import io
+        headings = [p.text for p in Document(io.BytesIO(files[0][1])).paragraphs]
+        self.assertIn("Обзор программы", headings)
+        self.assertIn("Охват мышц за неделю", headings)
+
+
+class AdjustmentTest(DbTestCase):
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(60)
+        db.finish_onboarding(60, {"goal": "hypertrophy", "age": 25, "height": 180, "weight": 80, "sex": "male",
+                                  "training_exp": "intermediate"}, ALL_EQUIPMENT)
+        db.save_program(60, "Моя", "ai_generated", BALANCED_DAYS, overview="Старый обзор")
+
+    def send(self, text, result, files=None):
+        texts = []
+        with mock.patch.object(llm, "chat_json", return_value=result) as m:
+            router.handle_message(60, text, NOW, lambda t, k=None: texts.append(t), (lambda n, d: files.append(n)) if files is not None else None)
+        return texts, m
+
+    def changed_days(self):
+        days = [dict(d, exercises=[dict(e) for e in d["exercises"]]) for d in BALANCED_DAYS]
+        days[0]["exercises"].append(_ex("face_pull_cable", 3, 99))   # новое упражнение
+        days[0]["exercises"][0]["target_weight"] = 1.0                # модель «забыла» текущий вес — код вернёт свой
+        days[1]["day_name"] = "Другое имя"                            # и испортила имя дня — код вернёт прежнее
+        return days
+
+    def test_explicit_adjustment_keeps_weights_and_day_names_and_history(self):
+        db.apply_report(60, db.get_active_program(60)["id"], "2026-10-10", "День 1", "жим 60", "ок", {}, {})
+        files = []
+        result = {"status": "applied", "message": "Добавил заднюю дельту.", "overview": "Новый обзор", "days": self.changed_days()}
+        texts, _ = self.send("Правка: больше на заднюю дельту", result, files)
+        prog = db.get_active_program(60)
+        self.assertEqual([d["day_name"] for d in prog["days"]], ["День 1", "День 2", "День 3"])
+        self.assertEqual(prog["days"][0]["exercises"][0]["target_weight"], 60.0)
+        self.assertEqual(prog["days"][0]["exercises"][-1]["exercise_name"], exercises_db.EXERCISES_BY_ID["face_pull_cable"]["name"])
+        self.assertEqual(prog["overview"], "Новый обзор")
+        self.assertIn("Добавил заднюю дельту.", texts[-1])
+        self.assertEqual(files, ["Моя.docx"])
+        self.assertIsNotNone(db.get_last_log(60, program_id=prog["id"]))  # история и цикл дней сохранены
+        self.assertFalse(any("Жим" in t for t in texts))  # программа в чат не пишется — только файл
+
+    def test_declined_and_unclear_change_nothing(self):
+        for status in ("declined", "unclear"):
+            texts, _ = self.send("Правка: убери все ноги", {"status": status, "message": "Ноги убирать нельзя.", "days": []})
+            self.assertEqual(texts[-1], "Ноги убирать нельзя.")
+        self.assertEqual(len(db.get_active_program(60)["days"][0]["exercises"]), 6)
+
+    def test_changing_number_of_days_is_refused(self):
+        texts, _ = self.send("Правка: сделай 2 дня", {"status": "applied", "message": "ок", "days": BALANCED_DAYS[:2]})
+        self.assertIn("/schedule", texts[-1])
+        self.assertEqual(len(db.get_active_program(60)["days"]), 3)
+
+    def test_llm_failure_and_garbage_keep_program(self):
+        with mock.patch.object(llm, "chat_json", side_effect=llm.LLMError("down")):
+            texts = []
+            router.handle_message(60, "Правка: добавь плечи", NOW, lambda t, k=None: texts.append(t))
+        self.assertEqual(texts[-1], router.ADJUST_FAIL_TEXT)
+        texts, _ = self.send("/adjust добавь плечи", {"status": "что-то", "message": "?"})
+        self.assertEqual(texts[-1], router.ADJUST_FAIL_TEXT)
+        self.assertEqual(db.get_active_program(60)["overview"], "Старый обзор")
+
+    def test_adjust_without_text_shows_hint_without_llm(self):
+        with mock.patch.object(llm, "chat_json") as m:
+            texts = []
+            router.handle_message(60, "/adjust", NOW, lambda t, k=None: texts.append(t))
+            router.handle_message(60, "Правка:", NOW, lambda t, k=None: texts.append(t))
+        m.assert_not_called()
+        self.assertEqual(texts, [router.ADJUST_HINT, router.ADJUST_HINT])
+
+    def test_wish_without_prefix_is_adjustment_only_before_first_report(self):
+        result = {"status": "declined", "message": "Нельзя.", "days": []}
+        texts, m = self.send("Хочу больше упражнений на плечи", result)
+        self.assertEqual(texts[-1], "Нельзя.")
+        self.assertTrue(m.called)
+        db.apply_report(60, db.get_active_program(60)["id"], "2026-10-10", "День 1", "жим 60", "ок", {}, {})
+        texts, m = self.send("Хочу больше упражнений на плечи", result)
+        self.assertEqual(texts, [router.REPORT_HINT])
+        m.assert_not_called()
+
+    def test_report_is_not_mistaken_for_wish(self):
+        for text in ("Жим 80 3х8, хочу больше вес", "Всё по плану, хочу ещё", "Жим 80, присед 100"):
+            self.assertFalse(router.looks_like_adjustment(text), text)
+        self.assertTrue(router.looks_like_adjustment("Добавь больше упражнений на плечи"))
+        self.assertEqual(router.extract_adjustment("Правка: убери жим"), "убери жим")
+        self.assertIsNone(router.extract_adjustment("Исправление: присед был 95"))
+
+    def test_prompt_demands_common_sense(self):
+        from core import prompt
+        text = prompt.build_adjustment_prompt({"training_exp": "advanced"}, ["barbell"], "—", "{}", "убери ноги")
+        for part in ("Здравый смысл", "/schedule", "БЕЗ ИЗМЕНЕНИЙ", "partial"):
+            self.assertIn(part, text)
+
+
+class PlanOnlyInFileTest(DbTestCase):
+    OK = {"status": "ok", "day_name": "День 1", "message": "Отлично!", "updates": [{"exercise_name": "Жим лёжа", "new_weight": 82.5}]}
+
+    def test_reply_has_no_plan_when_file_is_sent(self):
+        self.make_user_with_program(70)
+        texts, files = [], []
+        with mock.patch.object(llm, "chat_json", return_value=self.OK):
+            router.handle_message(70, "жим 80 3х8", NOW, lambda t, k=None: texts.append(t), lambda n, d: files.append(n))
+        self.assertEqual(len(texts), 1)
+        self.assertIn("Отлично!", texts[0])
+        self.assertIn("в файле", texts[0])
+        self.assertNotIn("Присед", texts[0])
+        self.assertNotIn("82.5", texts[0])
+        self.assertEqual(files, ["День 2.docx"])
+        self.assertNotIn("Присед", db.get_last_log(70)["coach_reply"])
+
+    def test_plan_falls_back_to_text_when_file_cannot_be_sent(self):
+        self.make_user_with_program(71)
+        for send_file in (None, mock.Mock(side_effect=RuntimeError("VK"))):
+            db.update_fsm_state(71, "ACTIVE", {})
+            with db.get_connection() as conn:
+                conn.execute("DELETE FROM workout_logs WHERE user_id = 71")
+                conn.execute("UPDATE users SET last_submission_date = NULL WHERE user_id = 71")
+            texts = []
+            with mock.patch.object(llm, "chat_json", return_value=self.OK):
+                router.handle_message(71, "жим 80 3х8", NOW, lambda t, k=None: texts.append(t), send_file)
+            self.assertEqual(len(texts), 2, texts)
+            self.assertIn("Присед", texts[1])  # без файла план не теряется
+
+    def test_skipped_workout_also_uses_file(self):
+        self.make_user_with_program(72)
+        out = []
+        with mock.patch.object(llm, "chat_json", return_value={"status": "skipped", "message": "Бывает.", "updates": []}):
+            reply = coach.process_workout_report(72, "пропустил", NOW, doc_out=out)
+        self.assertNotIn("Жим лёжа", reply)
+        self.assertIn("Жим лёжа", out[0]["fallback_text"])
+
+    def test_without_doc_out_plan_stays_in_text(self):
+        self.make_user_with_program(73)
+        with mock.patch.object(llm, "chat_json", return_value=self.OK):
+            reply = coach.process_workout_report(73, "жим 80 3х8", NOW)
+        self.assertIn("Присед", reply)
+
+    def test_my_program_is_a_file_with_text_only_as_fallback(self):
+        self.make_user_with_program(74)
+        texts, files = [], []
+        router.handle_message(74, "/my_program", NOW, lambda t, k=None: texts.append(t), lambda n, d: files.append(n))
+        self.assertEqual((texts, files), ([], ["Тест.docx"]))
 
 
 class LibraryTest(unittest.TestCase):

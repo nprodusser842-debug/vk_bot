@@ -43,13 +43,24 @@ def _set_cell(cell, text: str, width_cm: float, bold: bool = False) -> None:
     run.font.size = Pt(10)
 
 
-def build_docx(title: str, sections: List[Section], footer: Optional[str] = None) -> bytes:
+def build_docx(
+    title: str,
+    sections: List[Section],
+    footer: Optional[str] = None,
+    intro: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+) -> bytes:
     """
-    Собирает документ: заголовок и по таблице на каждый раздел (день тренировки).
+    Собирает документ: заголовок, необязательный вводный блок и по таблице на каждый раздел (день тренировки).
     Строка таблицы — (упражнение, вес, подходы×повторы, отдых, RIR); номер добавляется автоматически.
+    intro — список блоков (заголовок, абзацы/пункты), например обзор программы и охват мышц.
     """
     doc = Document()
     doc.add_heading(title, level=1)
+
+    for heading, paragraphs in intro or []:
+        doc.add_heading(heading, level=2)
+        for text in paragraphs:
+            doc.add_paragraph(text)
 
     for heading, rows in sections:
         if len(sections) > 1:

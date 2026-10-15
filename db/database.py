@@ -101,6 +101,9 @@ def init_db():
             base_lifts_text TEXT,                  -- Как атлет описал свои показатели своими словами
             weights_range TEXT DEFAULT '{}',       -- JSON: диапазон/шаг гантелей, мин. блин для штанги
             weights_range_text TEXT,               -- Как атлет описал наличный разброс весов своими словами
+            muscle_focus TEXT DEFAULT '[]',        -- JSON: группы, на которые атлет хочет сделать упор (chest/back/shoulders/legs/arms/core)
+            muscle_skip TEXT DEFAULT '[]',         -- JSON: группы, которые атлет качать не хочет (минимальный объём)
+            muscle_prefs_text TEXT,                -- Пожелания по мышцам дословно
             reminders_enabled INTEGER DEFAULT 1,   -- Напоминания о тренировке (вечер накануне + утро в день)
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
@@ -124,6 +127,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             title TEXT NOT NULL,                   -- Название программы (например, "Full Body 3 дня")
+            overview TEXT,                         -- Обзор: почему программа составлена именно так
             source_type TEXT NOT NULL,             -- 'custom' (загрузил сам) или 'ai_generated' (сделал бот)
             is_active INTEGER DEFAULT 1,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -192,6 +196,10 @@ def init_db():
         _ensure_column(cursor, "profiles", "weights_range", "TEXT DEFAULT '{}'")
         _ensure_column(cursor, "profiles", "weights_range_text", "TEXT")
         _ensure_column(cursor, "profiles", "reminders_enabled", "INTEGER DEFAULT 1")
+        _ensure_column(cursor, "profiles", "muscle_focus", "TEXT DEFAULT '[]'")
+        _ensure_column(cursor, "profiles", "muscle_skip", "TEXT DEFAULT '[]'")
+        _ensure_column(cursor, "profiles", "muscle_prefs_text", "TEXT")
+        _ensure_column(cursor, "programs", "overview", "TEXT")
         _ensure_column(cursor, "workout_logs", "program_id", "INTEGER")
         _ensure_column(cursor, "workout_logs", "weights_before", "TEXT DEFAULT '{}'")
 
@@ -285,6 +293,8 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
         {str(k): v for k, v in (profile_data.get("session_minutes_by_day") or {}).items()}, ensure_ascii=False
     )
     weights_range_json = json.dumps(profile_data.get("weights_range") or {}, ensure_ascii=False)
+    muscle_focus_json = json.dumps(profile_data.get("muscle_focus") or [], ensure_ascii=False)
+    muscle_skip_json = json.dumps(profile_data.get("muscle_skip") or [], ensure_ascii=False)
     tags = sorted({t.strip() for t in equipment_tags if t and t.strip()})  # без дублей и пустых
 
     with get_connection() as conn:
@@ -302,8 +312,8 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
             (user_id, goal, height, weight, age, sex, training_exp, injuries, allow_axial,
              other_sports, supplements, location_type, days_per_week, session_minutes,
              training_days, session_minutes_by_day, split_preference, base_lifts, base_lifts_text,
-             weights_range, weights_range_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             weights_range, weights_range_text, muscle_focus, muscle_skip, muscle_prefs_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 goal = excluded.goal,
                 height = excluded.height,
@@ -325,6 +335,9 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
                 base_lifts_text = excluded.base_lifts_text,
                 weights_range = excluded.weights_range,
                 weights_range_text = excluded.weights_range_text,
+                muscle_focus = excluded.muscle_focus,
+                muscle_skip = excluded.muscle_skip,
+                muscle_prefs_text = excluded.muscle_prefs_text,
                 updated_at = CURRENT_TIMESTAMP
         """, (
             user_id,
@@ -348,6 +361,9 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
             profile_data.get("raw_base_lifts"),
             weights_range_json,
             profile_data.get("raw_weights_range"),
+            muscle_focus_json,
+            muscle_skip_json,
+            profile_data.get("raw_muscle_prefs"),
         ))
 
         # 2. Сохраняем оборудование
@@ -383,6 +399,9 @@ def get_user_profile(user_id: int) -> Optional[Dict[str, Any]]:
         res["weights_range"] = _loads(res.get("weights_range"), {})
         res["raw_weights_range"] = res.get("weights_range_text")
         res["reminders_enabled"] = bool(res.get("reminders_enabled", 1))
+        res["muscle_focus"] = _loads(res.get("muscle_focus"), [])
+        res["muscle_skip"] = _loads(res.get("muscle_skip"), [])
+        res["raw_muscle_prefs"] = res.get("muscle_prefs_text")
         return res
 
 
@@ -460,37 +479,10 @@ def claim_reminder(user_id: int, local_date: str, kind: str) -> bool:
 
 # ==================== ОПЕРАЦИИ С ПРОГРАММОЙ ТРЕНИРОВОК ====================
 
-def save_program(user_id: int, title: str, source_type: str, days_data: List[Dict[str, Any]]) -> int:
-    """
-    Сохраняет программу тренировок и делает её единственной активной.
-    days_data — список дней, каждый день содержит:
-    {
-       "day_name": "День 1 (Грудь/Спина)",
-       "day_order": 1,                      # необязательно: по умолчанию порядковый номер в списке
-       "exercises": [
-           {
-               "exercise_order": 1,         # необязательно: по умолчанию порядковый номер в списке
-               "exercise_id": "bench_press_barbell",
-               "exercise_name": "Жим штанги лёжа",
-               "sets": 3,
-               "reps": "8-10",
-               "target_weight": 80.0,
-               "rir": 2,
-               "rest_seconds": 120,
-               "notes": ""
-           }, ...
-       ]
-    }
-    Бросает ValueError при некорректных входных данных (до записи в БД).
-    """
-    if source_type not in VALID_SOURCE_TYPES:
-        raise ValueError(f"source_type должен быть одним из {sorted(VALID_SOURCE_TYPES)}, получено: {source_type!r}")
-    if not title or not title.strip():
-        raise ValueError("title не может быть пустым")
+def _program_rows(days_data: List[Dict[str, Any]]) -> list:
+    """Проверяет дни программы и превращает их в строки для program_exercises (ValueError до записи в БД)."""
     if not days_data:
         raise ValueError("days_data не может быть пустым")
-
-    # Валидируем и нормализуем заранее, чтобы не оставлять в БД «пустую» программу
     rows = []
     for d_idx, day in enumerate(days_data, start=1):
         day_name = day.get("day_name")
@@ -518,25 +510,93 @@ def save_program(user_id: int, title: str, source_type: str, days_data: List[Dic
                 ex.get("rest_seconds", 90),
                 ex.get("notes", ""),
             ))
+    return rows
+
+
+_INSERT_EXERCISES_SQL = """
+    INSERT INTO program_exercises
+    (program_id, day_name, day_order, exercise_order, exercise_id, exercise_name,
+     sets, reps, target_weight, rir, rest_seconds, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def save_program(
+    user_id: int,
+    title: str,
+    source_type: str,
+    days_data: List[Dict[str, Any]],
+    overview: Optional[str] = None,
+) -> int:
+    """
+    Сохраняет программу тренировок и делает её единственной активной.
+    days_data — список дней, каждый день содержит:
+    {
+       "day_name": "День 1 (Грудь/Спина)",
+       "day_order": 1,                      # необязательно: по умолчанию порядковый номер в списке
+       "exercises": [
+           {
+               "exercise_order": 1,         # необязательно: по умолчанию порядковый номер в списке
+               "exercise_id": "bench_press_barbell",
+               "exercise_name": "Жим штанги лёжа",
+               "sets": 3,
+               "reps": "8-10",
+               "target_weight": 80.0,
+               "rir": 2,
+               "rest_seconds": 120,
+               "notes": ""
+           }, ...
+       ]
+    }
+    overview — обзор программы (почему она такая), необязателен.
+    Бросает ValueError при некорректных входных данных (до записи в БД).
+    """
+    if source_type not in VALID_SOURCE_TYPES:
+        raise ValueError(f"source_type должен быть одним из {sorted(VALID_SOURCE_TYPES)}, получено: {source_type!r}")
+    if not title or not title.strip():
+        raise ValueError("title не может быть пустым")
+
+    # Валидируем и нормализуем заранее, чтобы не оставлять в БД «пустую» программу
+    rows = _program_rows(days_data)
 
     with get_connection(immediate=True) as conn:
         # Деактивируем предыдущие программы (частичный уникальный индекс гарантирует единственность активной)
         conn.execute("UPDATE programs SET is_active = 0 WHERE user_id = ? AND is_active = 1", (user_id,))
 
         cursor = conn.execute(
-            "INSERT INTO programs (user_id, title, source_type, is_active) VALUES (?, ?, ?, 1)",
-            (user_id, title.strip(), source_type),
+            "INSERT INTO programs (user_id, title, source_type, is_active, overview) VALUES (?, ?, ?, 1, ?)",
+            (user_id, title.strip(), source_type, overview),
         )
         program_id = cursor.lastrowid
 
-        conn.executemany("""
-            INSERT INTO program_exercises
-            (program_id, day_name, day_order, exercise_order, exercise_id, exercise_name,
-             sets, reps, target_weight, rir, rest_seconds, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, [(program_id, *r) for r in rows])
+        conn.executemany(_INSERT_EXERCISES_SQL, [(program_id, *r) for r in rows])
 
         return program_id
+
+
+def update_program_content(
+    program_id: int,
+    title: str,
+    days_data: List[Dict[str, Any]],
+    overview: Optional[str] = None,
+) -> None:
+    """
+    Заменяет упражнения АКТИВНОЙ программы на месте (правка по пожеланию атлета): сама программа, её история
+    отчётов и цикл дней сохраняются. Названия дней лучше оставлять прежними — по ним определяется следующий день.
+    """
+    if not title or not title.strip():
+        raise ValueError("title не может быть пустым")
+    rows = _program_rows(days_data)
+    with get_connection(immediate=True) as conn:
+        exists = conn.execute("SELECT 1 FROM programs WHERE id = ?", (program_id,)).fetchone()
+        if not exists:
+            raise ValueError("Программа не найдена")
+        conn.execute("DELETE FROM program_exercises WHERE program_id = ?", (program_id,))
+        conn.executemany(_INSERT_EXERCISES_SQL, [(program_id, *r) for r in rows])
+        conn.execute(
+            "UPDATE programs SET title = ?, overview = COALESCE(?, overview) WHERE id = ?",
+            (title.strip(), overview, program_id),
+        )
 
 
 def get_active_program(user_id: int) -> Optional[Dict[str, Any]]:

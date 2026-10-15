@@ -183,6 +183,13 @@ def get_step_keyboard(state: str, draft: dict) -> Optional[str]:
             [(SPLIT_LABELS["bro_split"], VkKeyboardColor.SECONDARY)],
         ])
 
+    if state == "STEP_MUSCLE_PREFS":
+        return build_keyboard([
+            [(NO_MUSCLE_PREFS_LABEL, VkKeyboardColor.POSITIVE)],
+            [("Упор на спину и плечи", VkKeyboardColor.PRIMARY), ("Упор на ноги", VkKeyboardColor.PRIMARY)],
+            [("Упор на грудь и руки", VkKeyboardColor.PRIMARY)],
+        ])
+
     if state == "STEP_PROGRAM_CHOICE":
         return build_keyboard([
             [("У меня есть своя программа 📋", VkKeyboardColor.PRIMARY)],
@@ -191,6 +198,17 @@ def get_step_keyboard(state: str, draft: dict) -> Optional[str]:
 
     return None
 
+
+NO_MUSCLE_PREFS_LABEL = "Без предпочтений — сбалансированно ✅"
+
+MUSCLE_PREFS_PROMPT = (
+    "💪 Есть ли предпочтения по группам мышц?\n"
+    "Напиши, на какие хочешь сделать упор (грудь, спина, плечи, ноги/ягодицы, руки, пресс) "
+    "и какие качать не хочешь — если такие есть.\n"
+    "Например: «Упор на спину и плечи, ноги не люблю».\n"
+    "Если предпочтений нет — жми «Без предпочтений». Программа в любом случае будет сбалансированной: "
+    "я постараюсь задействовать все группы мышц, а твои пожелания учту дополнительным объёмом."
+)
 
 INJURIES_PROMPT = (
     "⚠️ Теперь важнейший вопрос о здоровье суставов и позвоночника:\n"
@@ -248,6 +266,10 @@ REPROMPTS = {
         "блины от 1.25 кг») или нажми «Стандартный набор ✅»."
     ),
     "STEP_SPLIT": "Выбери желаемый формат сплита кнопкой ниже 👇",
+    "STEP_MUSCLE_PREFS": (
+        "Не понял. Напиши, на какие группы мышц сделать упор (грудь, спина, плечи, ноги, руки, пресс) "
+        "и какие не качать, например: «Упор на ноги, руки не нужны». Или нажми «Без предпочтений»."
+    ),
     "STEP_PROGRAM_CHOICE": "Выбери вариант кнопкой ниже 👇",
     "WAIT_CUSTOM_PROGRAM": (
         "Сообщение слишком короткое для программы. Пришли упражнения, подходы и веса "
@@ -517,6 +539,50 @@ def parse_split(text: str) -> Optional[str]:
         return "upper_lower"
     if "бро" in low or "сплит по групп" in low or "по мышечн" in low or "класс" in low:
         return "bro_split"
+    return None
+
+
+# Что атлет называет словами -> группа анкеты (см. core.balance.USER_GROUPS)
+MUSCLE_KEYWORDS = [
+    ("chest", r"груд\w*|пекторал\w*"),
+    ("back", r"спин\w*|широчайш\w*|лопатк\w*"),
+    ("shoulders", r"плеч\w*|дельт\w*"),
+    ("legs", r"\bног\w*|квадр\w*|ягодиц\w*|бедр\w*|ляжк\w*|икр\w*"),
+    ("arms", r"\bрук\w*|бицепс\w*|трицепс\w*|предплеч\w*"),
+    ("core", r"пресс\w*|\bкор\b|живот\w*"),
+]
+MUSCLE_NEGATION_RE = re.compile(r"\bне\b|\bбез\b|исключ|убер|убра|пропуст|нельзя|надоел")
+NO_MUSCLE_PREFS_RE = re.compile(
+    r"без предпочт|нет|любые|не важно|все равно|на твой выбор|на твое усмотрен|сбалансир|не знаю|равномерн|\bвсе\b"
+)
+
+
+def parse_muscle_prefs(text: str) -> Optional[dict]:
+    """
+    Пожелания по группам мышц: {"focus": [...], "skip": [...]} (оба списка пустые — «без предпочтений»),
+    None — ничего не поняли. Группа с отрицанием («ноги не люблю», «без рук») попадает в skip, остальные в focus.
+    """
+    low = _norm(text)
+    # «бицепс бедра» — это ноги, а не руки
+    low = re.sub(r"бицепс\w*\s+бедр\w*", "бедро", low)
+
+    focus: list = []
+    skip: list = []
+    for clause in re.split(r"[,;.!\n]|\s(?:но|а|зато)\s", low):
+        parts = [clause]
+        if MUSCLE_NEGATION_RE.search(clause):
+            parts = re.split(r"\sи\s", clause)  # «упор на спину и ноги не хочу» — отрицание относится к ногам
+        for part in parts:
+            target = skip if MUSCLE_NEGATION_RE.search(part) else focus
+            for group, pattern in MUSCLE_KEYWORDS:
+                if re.search(pattern, part) and group not in target:
+                    target.append(group)
+
+    focus = [g for g in focus if g not in skip]
+    if focus or skip:
+        return {"focus": focus, "skip": skip}
+    if NO_MUSCLE_PREFS_RE.search(low):
+        return {"focus": [], "skip": []}
     return None
 
 
@@ -856,6 +922,10 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
         wants_custom = bool(re.search(r"своя|свою|есть", low))
 
         if wants_generate:
+            if draft.get("training_exp") != "beginner":
+                # у новичка приоритетов нет — программа просто сбалансированная; остальных спрашиваем об упоре
+                _save(user_id, "STEP_MUSCLE_PREFS", draft)
+                return MUSCLE_PREFS_PROMPT, get_step_keyboard("STEP_MUSCLE_PREFS", draft)
             db.finish_onboarding(user_id, draft, draft.get("equipment", []))
             return ACTION_GENERATE_PROGRAM, None
 
@@ -874,6 +944,18 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
             return msg, None
 
         return _reprompt(state, draft)
+
+    # ---------------- 9.1. ПРЕДПОЧТЕНИЯ ПО ГРУППАМ МЫШЦ (не новички, перед генерацией) ----------------
+    if state == "STEP_MUSCLE_PREFS":
+        prefs = parse_muscle_prefs(clean_text)
+        if prefs is None:
+            return _reprompt(state, draft)
+
+        draft["muscle_focus"] = prefs["focus"]
+        draft["muscle_skip"] = prefs["skip"]
+        draft["raw_muscle_prefs"] = clean_text[:MAX_FREE_TEXT] if (prefs["focus"] or prefs["skip"]) else None
+        db.finish_onboarding(user_id, draft, draft.get("equipment", []))
+        return ACTION_GENERATE_PROGRAM, None
 
     # ---------------- 10. ПАРСИНГ СВОЕЙ ПРОГРАММЫ ----------------
     if state == "WAIT_CUSTOM_PROGRAM":
