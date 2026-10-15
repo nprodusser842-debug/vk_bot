@@ -48,6 +48,19 @@ def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, int(round(num))))
 
 
+def _drop_same_day_variants(exercises: list) -> list:
+    """Два варианта одного движения в один день (например, оба грифа на бицепс) — лишнее: оставляем первый."""
+    seen, result = set(), []
+    for ex in exercises:
+        group = (exercises_db.EXERCISES_BY_ID.get(ex["exercise_id"] or "") or {}).get("variant_group")
+        if group:
+            if group in seen:
+                continue
+            seen.add(group)
+        result.append(ex)
+    return result
+
+
 def normalize_program(raw: Any, weights_range: Optional[dict] = None) -> dict:
     """
     Приводит ответ модели к виду, который принимает db.save_program. ValueError — если программы нет.
@@ -73,6 +86,10 @@ def normalize_program(raw: Any, weights_range: Optional[dict] = None) -> dict:
             name = str(raw_ex.get("exercise_name") or raw_ex.get("name") or "").strip()
             if not name and ex_id:
                 name = exercises_db.EXERCISES_BY_ID[ex_id]["name"]
+            if ex_id and exercises_db.EXERCISES_BY_ID[ex_id].get("variant_group"):
+                # Варианты одного движения (прямой/Z-гриф, прямая/канатная рукоять) — разные упражнения с отдельной
+                # прогрессией; вариант должен быть явно назван в программе, поэтому имя берём из библиотеки
+                name = exercises_db.EXERCISES_BY_ID[ex_id]["name"]
             if not name:
                 continue
 
@@ -92,6 +109,7 @@ def normalize_program(raw: Any, weights_range: Optional[dict] = None) -> dict:
                 "rir": _clamp_int(raw_ex.get("rir"), 2, 0, 5),
                 "rest_seconds": _clamp_int(raw_ex.get("rest_seconds"), 90, 15, 600),
             })
+        exercises = _drop_same_day_variants(exercises)
         if exercises:
             days.append({"day_name": day_name, "exercises": exercises})
 
@@ -238,6 +256,12 @@ def adjust_program(user_id: int, request: str) -> Dict[str, Any]:
         d["day_name"]: {_ex_key(ex): ex["target_weight"] for ex in d["exercises"]} for d in current["days"]
     }
     all_weights = {k: w for d in old_weights.values() for k, w in d.items()}
+    # Для упражнений-вариантов имя теперь берётся из библиотеки (могло измениться), поэтому вес ищем ещё и по id
+    old_by_id: Dict[str, Dict[str, float]] = {
+        d["day_name"]: {ex["exercise_id"]: ex["target_weight"] for ex in d["exercises"] if ex.get("exercise_id")}
+        for d in current["days"]
+    }
+    all_by_id = {k: w for d in old_by_id.values() for k, w in d.items()}
     for new_day, old_day in zip(prog["days"], current["days"]):
         new_day["day_name"] = old_day["day_name"]
         for ex in new_day["exercises"]:
@@ -246,6 +270,10 @@ def adjust_program(user_id: int, request: str) -> Dict[str, Any]:
                 ex["target_weight"] = old_weights[old_day["day_name"]][key]
             elif key in all_weights:
                 ex["target_weight"] = all_weights[key]
+            elif ex.get("exercise_id") in old_by_id[old_day["day_name"]]:
+                ex["target_weight"] = old_by_id[old_day["day_name"]][ex["exercise_id"]]
+            elif ex.get("exercise_id") in all_by_id:
+                ex["target_weight"] = all_by_id[ex["exercise_id"]]
     prog["overview"] = prog["overview"] or current.get("overview")
     return {"status": status, "message": message or "Готово, программа обновлена.", "program": prog}
 

@@ -36,6 +36,10 @@ EQUIPMENT_CATALOG = {
     "13": ("Разгибание ног в тренажере", "leg_extension_machine"),
     "14": ("Хаммер / тренажер на грудь", "chest_machine"),
     "15": ("Резиновые петли / эспандеры", "resistance_band"),
+    "16": ("Тренажёр для жима от плеч", "shoulder_press_machine"),
+    "17": ("Т-гриф / рычажная тяга с упором грудью", "t_bar_machine"),
+    "18": ("Гакк-тренажёр (гакк-присед)", "hack_squat_machine"),
+    "19": ("Z-гриф (изогнутая штанга для бицепса) и блины", "ez_bar"),
 }
 
 ALL_EQUIPMENT_TAGS = {tag for _, tag in EQUIPMENT_CATALOG.values()}

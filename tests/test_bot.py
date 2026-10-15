@@ -1154,6 +1154,92 @@ class LibraryTest(unittest.TestCase):
         text = exercises_db.format_library_summary_for_prompt(["bodyweight", "barbell", "flat_bench"], ["knees"], False)
         self.assertIn("bench_press_barbell", text)
 
+    def test_every_exercise_is_reachable_from_questionnaire(self):
+        """Любое оборудование из библиотеки должно быть в анкете — иначе упражнение никогда не предложат."""
+        known = onboarding.ALL_EQUIPMENT_TAGS | {"bodyweight"}
+        for ex in exercises_db.EXERCISE_LIBRARY:
+            self.assertLessEqual(set(ex["equipment"]), known, ex["id"])
+        reachable = {e["id"] for e in exercises_db.get_available_exercises(known)}
+        self.assertEqual(reachable, {e["id"] for e in exercises_db.EXERCISE_LIBRARY})
+
+    def test_new_equipment_numbers_parse(self):
+        self.assertEqual(onboarding.parse_equipment("16-19"),
+                         {"shoulder_press_machine", "t_bar_machine", "hack_squat_machine", "ez_bar"})
+        self.assertIn("ez_bar", onboarding.parse_equipment("все"))
+        self.assertNotIn("ez_bar", onboarding.parse_equipment("все, кроме 19"))
+
+
+class VariantsTest(DbTestCase):
+    """Прямой/Z-гриф и прямая/канатная рукоять — разные упражнения с независимой прогрессией."""
+
+    def test_variants_are_explicit_in_names_and_equipment(self):
+        by_id = exercises_db.EXERCISES_BY_ID
+        self.assertIn("прямой гриф", by_id["biceps_curl_barbell"]["name"])
+        self.assertIn("Z-гриф", by_id["biceps_curl_ez_bar"]["name"])
+        self.assertIn("прямая рукоять", by_id["triceps_pushdown_cable"]["name"])
+        self.assertIn("канатная рукоять", by_id["triceps_pushdown_rope"]["name"])
+        self.assertEqual(by_id["biceps_curl_barbell"]["variant_group"], by_id["biceps_curl_ez_bar"]["variant_group"])
+        # Z-гриф предлагается только тем, у кого он есть
+        ids = {e["id"] for e in exercises_db.get_available_exercises(["barbell"])}
+        self.assertIn("biceps_curl_barbell", ids)
+        self.assertNotIn("biceps_curl_ez_bar", ids)
+        ids = {e["id"] for e in exercises_db.get_available_exercises(["ez_bar", "cable_crossover"])}
+        self.assertTrue({"biceps_curl_ez_bar", "triceps_pushdown_rope", "triceps_pushdown_cable"} <= ids)
+
+    def test_normalize_restores_variant_name_and_drops_same_day_duplicate(self):
+        raw = {"days": [
+            {"day_name": "Д1", "exercises": [
+                {"exercise_id": "biceps_curl_ez_bar", "exercise_name": "Сгибание со штангой", "sets": 3, "reps": "8-12", "target_weight": 25},
+                {"exercise_id": "biceps_curl_barbell", "exercise_name": "Сгибание со штангой", "sets": 3, "reps": "8-12", "target_weight": 30},
+                {"exercise_id": "triceps_pushdown_rope", "exercise_name": "Разгибание на блоке", "sets": 3, "reps": "10-12", "target_weight": 20},
+            ]},
+            {"day_name": "Д2", "exercises": [
+                {"exercise_id": "biceps_curl_barbell", "exercise_name": "Сгибание со штангой", "sets": 3, "reps": "8-12", "target_weight": 30},
+            ]},
+        ]}
+        prog = generator.normalize_program(raw)
+        names1 = [e["exercise_name"] for e in prog["days"][0]["exercises"]]
+        self.assertEqual(names1, [exercises_db.EXERCISES_BY_ID["biceps_curl_ez_bar"]["name"],
+                                  exercises_db.EXERCISES_BY_ID["triceps_pushdown_rope"]["name"]])
+        # на другом дне можно поставить другой вариант — чередование допустимо
+        self.assertIn("прямой гриф", prog["days"][1]["exercises"][0]["exercise_name"])
+
+    def test_ez_bar_weights_are_not_snapped_to_olympic_bar_grid(self):
+        from core import weights
+        wr = {"plate_min_kg": 1.25}
+        ez = {"exercise_id": "biceps_curl_ez_bar", "exercise_name": "x"}
+        bar = {"exercise_id": "biceps_curl_barbell", "exercise_name": "x"}
+        self.assertIsNone(weights.exercise_kind(ez))
+        self.assertEqual(weights.exercise_kind(bar), "barbell")
+        self.assertEqual(weights.exercise_kind({"exercise_name": "Сгибание с Z-грифом"}), None)
+
+    def test_progression_is_independent_per_variant(self):
+        db.get_or_create_user(80)
+        db.finish_onboarding(80, {"goal": "hypertrophy"}, ["bodyweight", "barbell", "ez_bar"])
+        straight, ez = (exercises_db.EXERCISES_BY_ID[i]["name"] for i in ("biceps_curl_barbell", "biceps_curl_ez_bar"))
+        days = [
+            {"day_name": "День 1", "exercises": [
+                {"exercise_id": "biceps_curl_barbell", "exercise_name": straight, "sets": 3, "reps": "8-10", "target_weight": 30.0, "rir": 2, "rest_seconds": 90}]},
+            {"day_name": "День 2", "exercises": [
+                {"exercise_id": "biceps_curl_ez_bar", "exercise_name": ez, "sets": 3, "reps": "10-12", "target_weight": 20.0, "rir": 2, "rest_seconds": 90}]},
+        ]
+        db.save_program(80, "Д", "custom", days)
+        result = {"status": "ok", "day_name": "День 1", "message": "ок", "updates": [{"exercise_name": straight, "new_weight": 32.5}]}
+        with mock.patch.object(llm, "chat_json", return_value=result) as m:
+            coach.process_workout_report(80, "бицепс 30х8", NOW)
+        sent = m.call_args[0][0]
+        self.assertIn(straight, sent[1]["content"])
+        self.assertIn(ez, sent[1]["content"])           # модель видит оба варианта как разные упражнения
+        self.assertIn("5b. ВАРИАНТЫ", sent[0]["content"])
+        prog = db.get_active_program(80)
+        w = {e["exercise_name"]: e["target_weight"] for d in prog["days"] for e in d["exercises"]}
+        self.assertEqual((w[straight], w[ez]), (32.5, 20.0))  # вес Z-грифа не тронут
+
+    def test_generation_prompt_has_variants_rule(self):
+        from core import prompt
+        text = prompt.build_generation_prompt({"training_exp": "intermediate"}, ["barbell"], "—")
+        self.assertIn("ВАРИАНТЫ ОДНОГО ДВИЖЕНИЯ", text)
+
 
 if __name__ == "__main__":
     unittest.main()

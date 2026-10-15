@@ -8,6 +8,8 @@ exercises_db.py — База упражнений с требованиями к
   axial_load   — True, если упражнение даёт существенную компрессию/нагрузку на позвоночник
                  (отсекается флагом allow_axial=False, например при болях в пояснице).
   joint_stress — суставы/зоны, которые упражнение заметно нагружает (отсекается по injuries).
+  variant_group — (необязательно) общий ключ упражнений-вариантов одного движения (прямой/Z-гриф, прямая/канатная
+                 рукоять). Это РАЗНЫЕ упражнения: у каждого свои вес и прогрессия, вариант всегда указан в названии.
   alternatives — id других упражнений из этой же библиотеки (целостность проверяется
                  при импорте функцией validate_library()).
 """
@@ -447,13 +449,27 @@ EXERCISE_LIBRARY = [
     # ==================== 7. РУКИ И КОР (БИЦЕПС / ТРИЦЕПС / ПРЕСС) ====================
     {
         "id": "biceps_curl_barbell",
-        "name": "Сгибание рук со штангой стоя",
+        "variant_group": "biceps_curl",
+        "name": "Сгибание рук на бицепс со штангой стоя (прямой гриф)",
         "pattern": "isolation_arms",
         "muscle_group": "Бицепс",
         "equipment": ["barbell"],
         "axial_load": False,
         "joint_stress": ["wrists", "elbows"],
-        "alternatives": ["biceps_curl_dumbbells", "biceps_curl_cable"],
+        "alternatives": ["biceps_curl_ez_bar", "biceps_curl_dumbbells", "biceps_curl_cable"],
+    },
+    {
+        # Вариант с Z-грифом: другой хват, мягче для запястий и локтей, веса и повторы отличаются от прямого грифа.
+        # Это ОТДЕЛЬНОЕ упражнение: прогрессия у него своя, вес с прямым грифом не переносится.
+        "id": "biceps_curl_ez_bar",
+        "variant_group": "biceps_curl",
+        "name": "Сгибание рук на бицепс со штангой стоя (Z-гриф)",
+        "pattern": "isolation_arms",
+        "muscle_group": "Бицепс",
+        "equipment": ["ez_bar"],
+        "axial_load": False,
+        "joint_stress": ["elbows"],
+        "alternatives": ["biceps_curl_barbell", "biceps_curl_dumbbells", "biceps_curl_cable"],
     },
     {
         "id": "biceps_curl_dumbbells",
@@ -463,7 +479,7 @@ EXERCISE_LIBRARY = [
         "equipment": ["dumbbells"],
         "axial_load": False,
         "joint_stress": [],
-        "alternatives": ["biceps_curl_barbell", "hammer_curls_dumbbells", "biceps_curl_cable"],
+        "alternatives": ["biceps_curl_barbell", "biceps_curl_ez_bar", "hammer_curls_dumbbells", "biceps_curl_cable"],
     },
     {
         "id": "hammer_curls_dumbbells",
@@ -487,13 +503,27 @@ EXERCISE_LIBRARY = [
     },
     {
         "id": "triceps_pushdown_cable",
-        "name": "Разгибание рук на верхнем блоке на трицепс (с канатом или рукоятью)",
+        "variant_group": "triceps_pushdown",
+        "name": "Разгибание рук на верхнем блоке на трицепс (прямая рукоять)",
         "pattern": "isolation_arms",
         "muscle_group": "Трицепс",
         "equipment": ["cable_crossover"],
         "axial_load": False,
         "joint_stress": ["elbows"],
-        "alternatives": ["overhead_triceps_dumbbell", "skull_crushers_dumbbells"],
+        "alternatives": ["triceps_pushdown_rope", "overhead_triceps_dumbbell", "skull_crushers_dumbbells"],
+    },
+    {
+        # Канатная рукоять: ход шире, кисти разводятся в нижней точке; вес обычно ниже, чем с прямой рукоятью.
+        # Отдельное упражнение со своей прогрессией.
+        "id": "triceps_pushdown_rope",
+        "variant_group": "triceps_pushdown",
+        "name": "Разгибание рук на верхнем блоке на трицепс (канатная рукоять)",
+        "pattern": "isolation_arms",
+        "muscle_group": "Трицепс",
+        "equipment": ["cable_crossover"],
+        "axial_load": False,
+        "joint_stress": ["elbows"],
+        "alternatives": ["triceps_pushdown_cable", "overhead_triceps_dumbbell", "skull_crushers_dumbbells"],
     },
     {
         "id": "overhead_triceps_dumbbell",
@@ -503,7 +533,7 @@ EXERCISE_LIBRARY = [
         "equipment": ["dumbbells"],
         "axial_load": False,
         "joint_stress": ["elbows"],
-        "alternatives": ["triceps_pushdown_cable", "skull_crushers_dumbbells", "dips_bench"],
+        "alternatives": ["triceps_pushdown_cable", "triceps_pushdown_rope", "skull_crushers_dumbbells", "dips_bench"],
     },
     {
         "id": "skull_crushers_dumbbells",

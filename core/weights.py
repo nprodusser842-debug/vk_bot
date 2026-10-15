@@ -20,6 +20,7 @@ def exercise_kind(ex: Dict[str, Any]) -> Optional[str]:
     lib = exercises_db.EXERCISES_BY_ID.get(ex.get("exercise_id") or "")
     if lib:
         equipment = set(lib.get("equipment", []))
+        # Z-гриф весит иначе, чем олимпийский (≈7–10 кг, а не 20): сетку весов штанги к нему не применяем
         if "dumbbells" in equipment:
             return "dumbbell"
         if "barbell" in equipment:
@@ -27,6 +28,8 @@ def exercise_kind(ex: Dict[str, Any]) -> Optional[str]:
         return None
     # Упражнение из программы атлета (нет id в библиотеке) — определяем по названию
     name = str(ex.get("exercise_name") or "").lower()
+    if "z-гриф" in name or "z гриф" in name or "изогнут" in name:
+        return None
     if "гантел" in name:
         return "dumbbell"
     if "штанг" in name:
