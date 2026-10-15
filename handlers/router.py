@@ -13,7 +13,7 @@ import time
 from collections import deque
 from typing import Callable, Deque, Dict, Optional, Tuple
 
-from core import coach, docs, generator, llm
+from core import coach, docs, generator, llm, technique
 from db import database as db
 from handlers import onboarding
 
@@ -37,6 +37,7 @@ HELP_TEXT = (
     "Команды:\n"
     "/my_program — моя программа и текущие веса\n"
     "/generate — составить новую программу (заменит текущую)\n"
+    "/technique — техника упражнения (список из твоей программы, номер или название)\n"
     "/adjust — пожелание по корректировке программы (или просто «Правка: ...»)\n"
     "/reset — заново пройти анкету\n"
     "/schedule — изменить дни и длительность тренировок\n"
@@ -298,6 +299,8 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
             )
         else:
             _generate_program(user_id, now, send, send_file)
+    elif cmd == "/technique":
+        send(technique.technique_reply(text[len("/technique"):].strip(), db.get_active_program(user_id)))
     elif cmd == "/adjust":
         _adjust_program(user_id, text[len("/adjust"):].strip(), now, send, send_file)
     elif cmd == "/schedule":

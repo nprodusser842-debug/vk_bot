@@ -1241,5 +1241,60 @@ class VariantsTest(DbTestCase):
         self.assertIn("ВАРИАНТЫ ОДНОГО ДВИЖЕНИЯ", text)
 
 
+class TechniqueTest(DbTestCase):
+    def test_every_exercise_has_cues_and_video_keys_are_valid(self):
+        from core import exercise_videos, technique
+        for ex in exercises_db.EXERCISE_LIBRARY:
+            self.assertTrue(3 <= len(technique.CUES.get(ex["id"], [])) <= 4, ex["id"])
+        self.assertLessEqual(set(technique.CUES), set(exercises_db.EXERCISES_BY_ID))
+        self.assertLessEqual(set(technique.ALIASES), set(exercises_db.EXERCISES_BY_ID))
+        for ex_id, url in exercise_videos.VIDEO_URLS.items():
+            self.assertIn(ex_id, exercises_db.EXERCISES_BY_ID)
+            self.assertTrue(url.startswith("https://"), ex_id)
+
+    def test_search_by_name_alias_and_number(self):
+        from core import technique
+        prog = {"days": [{"day_name": "Д1", "exercises": [_ex("romanian_deadlift_barbell"), _ex("face_pull_cable")]}]}
+        self.assertEqual(technique.find_exercises("румынская тяга")[0]["id"], "romanian_deadlift_barbell")
+        self.assertEqual(technique.find_exercises("румынка", prog)[0]["id"], "romanian_deadlift_barbell")
+        self.assertEqual(technique.find_exercises("face pull")[0]["id"], "face_pull_cable")
+        self.assertEqual(technique.find_exercises("абракадабра"), [])
+        self.assertIn("Face pull", technique.technique_reply("2", prog))
+        self.assertIn("1. Румынская тяга", technique.technique_reply("", prog))
+        self.assertIn("Нет упражнения", technique.technique_reply("9", prog))
+        # неоднозначный запрос — просим уточнить
+        self.assertIn("уточни", technique.technique_reply("сгибание рук", None))
+
+    def test_reply_has_video_link_only_when_present(self):
+        from core import exercise_videos, technique
+        self.assertIn("пока нет", technique.technique_reply("планка", None))
+        with mock.patch.dict(exercise_videos.VIDEO_URLS, {"plank": "https://youtu.be/abc"}):
+            self.assertIn("https://youtu.be/abc", technique.technique_reply("планка", None))
+            line = coach.fmt_exercise_line(_ex("plank"))
+            self.assertIn("https://youtu.be/abc", line)
+
+    def test_technique_command(self):
+        self.make_user_with_program(90)
+        texts = []
+        router.handle_message(90, "/technique", NOW, lambda t, k=None: texts.append(t))
+        router.handle_message(90, "/technique жим лёжа", NOW, lambda t, k=None: texts.append(t))
+        router.handle_message(90, "/help", NOW, lambda t, k=None: texts.append(t))
+        self.assertIn("🎯", texts[1])
+        self.assertIn("/technique", texts[2])
+
+    def test_word_name_becomes_hyperlink_when_video_exists(self):
+        import io
+        from docx import Document
+        from core import docs, exercise_videos
+        with mock.patch.dict(exercise_videos.VIDEO_URLS, {"plank": "https://youtu.be/abc"}):
+            rows = coach.doc_rows([{**_ex("plank"), "id": 1}, {**_ex("floor_crunches"), "id": 2}])
+        data = docs.build_docx("T", [("Д", rows)])
+        doc = Document(io.BytesIO(data))
+        self.assertEqual([r.cells[1].text for r in doc.tables[0].rows[1:]],
+                         [exercises_db.EXERCISES_BY_ID["plank"]["name"], exercises_db.EXERCISES_BY_ID["floor_crunches"]["name"]])
+        links = [r for r in doc.part.rels.values() if r.reltype.endswith("/hyperlink")]
+        self.assertEqual([r.target_ref for r in links], ["https://youtu.be/abc"])
+
+
 if __name__ == "__main__":
     unittest.main()

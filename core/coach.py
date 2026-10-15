@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from core import balance, docs, exercises_db, llm, weights
+from core import balance, docs, exercises_db, llm, technique, weights
 from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message, format_weights_constraint
 from db import database as db
 
@@ -58,11 +58,24 @@ def exercise_cells(ex: Dict[str, Any], weight: Optional[float] = None) -> Tuple[
 
 def fmt_exercise_line(ex: Dict[str, Any], weight: Optional[float] = None) -> str:
     name, w, sets_reps, rest, rir = exercise_cells(ex, weight)
-    return f"{name} | {w} | {sets_reps} | отдых {rest} | RIR {rir}"
+    line = f"{name} | {w} | {sets_reps} | отдых {rest} | RIR {rir}"
+    url = technique.video_url_for(ex)
+    return f"{line} | ▶️ {url}" if url else line
+
+
+def doc_rows(exercises: List[Dict[str, Any]], weights: Optional[Dict[int, float]] = None) -> List[Tuple[Any, ...]]:
+    """Строки таблицы Word: если для упражнения есть видео техники, название становится гиперссылкой."""
+    rows = []
+    for ex in exercises:
+        cells = exercise_cells(ex, (weights or {}).get(ex["id"]))
+        url = technique.video_url_for(ex)
+        rows.append(((cells[0], url), *cells[1:]) if url else cells)
+    return rows
 
 
 PLAN_IN_FILE_HINT = "📎 План на следующую тренировку — в файле ниже."
-DOC_FOOTER = "Для гантелей вес указан на одну гантель. Подробности и отчёты — в чате с тренером."
+DOC_FOOTER = ("Для гантелей вес указан на одну гантель. Техника упражнений — команда /technique в чате с тренером. "
+              "Подробности и отчёты — там же.")
 
 
 def program_intro(prog: Dict[str, Any]) -> List[Tuple[str, List[str]]]:
@@ -81,7 +94,7 @@ def program_document(prog: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "filename": f"{docs.safe_filename(prog['title'], 'Программа')}.docx",
         "title": prog["title"],
-        "sections": [(d["day_name"], [exercise_cells(ex) for ex in d["exercises"]]) for d in prog["days"]],
+        "sections": [(d["day_name"], doc_rows(d["exercises"])) for d in prog["days"]],
         "footer": DOC_FOOTER,
         "intro": program_intro(prog),
     }
@@ -232,7 +245,7 @@ def _plan_document(title: str, day: Dict[str, Any], weights: Dict[int, float]) -
     return {
         "filename": f"{docs.safe_filename(day['day_name'], 'plan')}.docx",
         "title": f"{title} — {day['day_name']}",
-        "sections": [(day["day_name"], [exercise_cells(ex, weights.get(ex["id"])) for ex in day["exercises"]])],
+        "sections": [(day["day_name"], doc_rows(day["exercises"], weights))],
         "footer": DOC_FOOTER,
         # если Word-файл не удастся отправить, план уйдёт текстом — иначе атлет останется без плана
         "fallback_text": _plan_text(title, day, weights),

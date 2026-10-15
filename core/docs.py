@@ -5,10 +5,11 @@ Word-документы с планом тренировки (отправляю
 
 import io
 import re
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 from docx import Document
 from docx.oxml import OxmlElement
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 
@@ -16,7 +17,9 @@ HEADERS = ("№", "Упражнение", "Вес", "Подходы × повт�
 COLUMN_WIDTHS_CM = (1.0, 6.5, 3.2, 3.2, 2.0, 1.3)
 HEADER_FILL = "D9D9D9"
 
-Row = Sequence[str]
+# Ячейка — строка или пара (текст, ссылка): во втором случае текст становится кликабельной гиперссылкой
+Cell = Union[str, Tuple[str, str]]
+Row = Sequence[Cell]
 Section = Tuple[str, Iterable[Row]]
 
 
@@ -35,10 +38,37 @@ def _shade(cell, fill: str) -> None:
     props.append(shading)
 
 
-def _set_cell(cell, text: str, width_cm: float, bold: bool = False) -> None:
+def _add_hyperlink(paragraph, text: str, url: str, size_pt: int = 10) -> None:
+    """Добавляет в абзац кликабельную ссылку (синий подчёркнутый текст)."""
+    r_id = paragraph.part.relate_to(url, RT.HYPERLINK, is_external=True)
+    link = OxmlElement("w:hyperlink")
+    link.set(qn("r:id"), r_id)
+    run = OxmlElement("w:r")
+    props = OxmlElement("w:rPr")
+    color = OxmlElement("w:color")
+    color.set(qn("w:val"), "0563C1")
+    size = OxmlElement("w:sz")
+    size.set(qn("w:val"), str(size_pt * 2))
+    underline = OxmlElement("w:u")
+    underline.set(qn("w:val"), "single")
+    for element in (color, size, underline):  # порядок элементов задан схемой Word
+        props.append(element)
+    run.append(props)
+    node = OxmlElement("w:t")
+    node.text = text
+    node.set(qn("xml:space"), "preserve")
+    run.append(node)
+    link.append(run)
+    paragraph._p.append(link)
+
+
+def _set_cell(cell, content: Cell, width_cm: float, bold: bool = False) -> None:
     cell.width = Cm(width_cm)
     paragraph = cell.paragraphs[0]
-    run = paragraph.add_run(text)
+    if isinstance(content, tuple):
+        _add_hyperlink(paragraph, content[0], content[1])
+        return
+    run = paragraph.add_run(content)
     run.bold = bold
     run.font.size = Pt(10)
 
@@ -75,7 +105,7 @@ def build_docx(
             _shade(cell, HEADER_FILL)
         for number, row in enumerate(rows, start=1):
             cells = table.add_row().cells
-            for cell, text, width in zip(cells, (str(number), *map(str, row)), COLUMN_WIDTHS_CM):
+            for cell, text, width in zip(cells, (str(number), *(c if isinstance(c, tuple) else str(c) for c in row)), COLUMN_WIDTHS_CM):
                 _set_cell(cell, text, width)
         doc.add_paragraph()
 
