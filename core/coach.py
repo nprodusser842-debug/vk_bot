@@ -22,6 +22,7 @@ HISTORY_LOGS = 3
 HISTORY_ITEM_CHARS = 700
 
 DAY_NAMES_RU = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+WEEKDAY_SHORT_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
 NO_PROGRAM_TEXT = (
     "У тебя пока нет активной программы.\n"
@@ -29,6 +30,10 @@ NO_PROGRAM_TEXT = (
     "• Или пришли свою программу одним сообщением (упражнения, подходы, веса)."
 )
 LLM_FAIL_TEXT = "⚠️ Не получилось получить ответ тренера (сервис временно недоступен). Отчёт не потерян — отправь его ещё раз через минуту."
+
+
+def is_correction(text: str) -> bool:
+    return _norm(text).startswith(CORRECTION_PREFIX)
 
 
 def _norm(text: str) -> str:
@@ -134,7 +139,7 @@ def _program_text_for_model(prog: Dict[str, Any], weights_override: Optional[Dic
     return "\n".join(lines)
 
 
-def _history_for_model(user_id: int, program_id: int, skip_log_id: Optional[int] = None) -> str:
+def _history_for_model(user_id: int, program_id: Optional[int], skip_log_id: Optional[int] = None) -> str:
     items = []
     for log_row in db.get_recent_logs(user_id, limit=HISTORY_LOGS + 1, program_id=program_id):
         if skip_log_id is not None and log_row["id"] == skip_log_id:
@@ -252,15 +257,91 @@ def _plan_document(title: str, day: Dict[str, Any], weights: Dict[int, float]) -
     }
 
 
+REPORT_BACK_DAYS = 6    # отчёт «за прошедшую тренировку» принимаем не дальше чем на столько дней назад
+REPORT_AHEAD_DAYS = 2   # и за тренировку, которую атлет сделал раньше срока, — не дальше чем на столько вперёд
+
+
+def report_day_options(user_id: int, now: datetime.datetime) -> Optional[List[datetime.date]]:
+    """
+    Защита от «накрутки» отчётов. Если сегодня день по расписанию (или расписания нет), уточнять нечего: None.
+    Если сегодня НЕ тренировочный день, отчёт нужно привязать к одному из дней расписания: возвращаем даты слотов
+    (за последние дни и ближайшие вперёд), по которым отчёта ещё нет. Пустой список — принимать нечего:
+    все тренировки недели по расписанию уже отчитаны.
+    """
+    profile = db.get_user_profile(user_id)
+    days = set((profile or {}).get("training_days") or [])
+    today = now.date()
+    if not days or today.weekday() in days:
+        return None
+    floor = db.first_program_date(user_id)  # до появления первой программы тренироваться по ней было нельзя
+    options = []
+    for offset in range(-REPORT_BACK_DAYS, REPORT_AHEAD_DAYS + 1):
+        day = today + datetime.timedelta(days=offset)
+        if day == today or day.weekday() not in days:
+            continue
+        if floor and day.isoformat() < floor:
+            continue
+        if db.has_submitted_on(user_id, day.isoformat()):
+            continue
+        options.append(day)
+    return options
+
+
+class DayClarificationNeeded(Exception):
+    """Отчёт принят моделью как выполненная тренировка, но прислан не в тренировочный день и не привязан к дню расписания."""
+
+    def __init__(self, options: List[datetime.date]):
+        super().__init__("report day clarification needed")
+        self.options = options
+
+
+def format_slot(day: datetime.date) -> str:
+    """«Пн 12.10» — так день показывается на кнопках и в вопросе."""
+    return f"{WEEKDAY_SHORT_RU[day.weekday()]} {day.strftime('%d.%m')}"
+
+
+def parse_report_day(text: str, options: List[datetime.date], now: datetime.datetime) -> Optional[datetime.date]:
+    """Дата слота из ответа атлета: «Пн 12.10», «пн», «понедельник», «12.10», «вчера», «позавчера». None — не понял."""
+    low = _norm(text)
+    today = now.date()
+    if not low:
+        return None
+    by_offset = {"вчера": -1, "позавчера": -2, "завтра": 1}
+    for word, offset in by_offset.items():
+        if re.search(rf"\b{word}\b", low):
+            day = today + datetime.timedelta(days=offset)
+            return day if day in options else None
+    m = re.search(r"\b(\d{1,2})[.\-/](\d{1,2})\b", low)
+    if m:
+        for day in options:
+            if (day.day, day.month) == (int(m.group(1)), int(m.group(2))):
+                return day
+        return None
+    matches = [day for day in options if _weekday_matches(low, day.weekday())]
+    if len(matches) == 1:
+        return matches[0]
+    return None  # ничего не названо или названо неоднозначно (два одинаковых дня недели в окне)
+
+
+_WEEKDAY_WORDS = [r"пн|поне\w*", r"вт|втор\w*", r"ср|сред\w*", r"чт|четв\w*", r"пт|пятн\w*", r"сб|субб\w*", r"вс|воскр\w*"]
+
+
+def _weekday_matches(low: str, weekday: int) -> bool:
+    return bool(re.search(rf"(?<![а-я])(?:{_WEEKDAY_WORDS[weekday]})(?![а-я])", low))
+
+
 def process_workout_report(
     user_id: int,
     text: str,
     now: datetime.datetime,
     doc_out: Optional[List[Dict[str, Any]]] = None,
+    report_date: Optional[datetime.date] = None,
 ) -> str:
     """
     Возвращает текст ответа атлету. now — «сейчас» в часовом поясе бота.
     Если передан список doc_out, в него добавляется описание Word-файла с планом (только при успешном ответе).
+    report_date — дата тренировки, к которой атлет отнёс отчёт, если отправил его не в тренировочный день
+    (см. report_day_options); по умолчанию — сегодня.
     """
     text = (text or "").strip()
     if not text:
@@ -272,8 +353,8 @@ def process_workout_report(
     if not prog:
         return NO_PROGRAM_TEXT
 
-    today = now.date().isoformat()
-    is_correction = _norm(text).startswith(CORRECTION_PREFIX)
+    today = (report_date or now.date()).isoformat()
+    is_correction = globals()["is_correction"](text)
     report_text = text
     previous_log: Optional[Dict[str, Any]] = None
     weights_override: Optional[Dict[int, float]] = None
@@ -291,10 +372,16 @@ def process_workout_report(
         if db.has_submitted_on(user_id, today):
             return ("Отчёт за сегодня уже принят. Если нужно что-то поправить, напиши сообщение, "
                     "которое начинается с «Исправление:», например: «Исправление: присед был 95, а не 90».")
-        expected = expected_day_name(prog, db.get_last_log(user_id, program_id=prog["id"]))
+        expected = expected_day_name(prog, db.get_cycle_log(user_id, prog))
 
-    date_line = f"[Дата отправки отчёта: {today}, {DAY_NAMES_RU[now.weekday()]}]"
-    history = _history_for_model(user_id, prog["id"], skip_log_id=previous_log["id"] if previous_log else None)
+    date_line = f"[Дата отправки отчёта: {now.date().isoformat()}, {DAY_NAMES_RU[now.weekday()]}]"
+    if report_date and report_date != now.date():
+        date_line += f"\n[Атлет отнёс отчёт к тренировке {today} ({DAY_NAMES_RU[report_date.weekday()]}) по расписанию]"
+    # у новой версии программы своих отчётов ещё нет — берём историю атлета целиком, а не пустоту
+    history = _history_for_model(
+        user_id, None if prog.get("parent_program_id") else prog["id"],
+        skip_log_id=previous_log["id"] if previous_log else None,
+    )
     profile = db.get_user_profile(user_id)
     weights_constraint = None
     if profile:
@@ -337,6 +424,12 @@ def process_workout_report(
         log.error("Неожиданный status от модели: %r", status)
         return LLM_FAIL_TEXT
 
+    if report_date is None and not is_correction:
+        # Страховка от обхода вопроса о дне (например, «пропустил, но вот результаты: ...» в нетренировочный день)
+        options = report_day_options(user_id, now)
+        if options is not None:
+            raise DayClarificationNeeded(options)
+
     day = _find_day(prog, result.get("day_name"))
     if day is None:
         names = ", ".join(d["day_name"] for d in prog["days"])
@@ -370,6 +463,7 @@ def process_workout_report(
         updates=updates,
         weights_before=weights_before,
         replace_log_id=previous_log["id"] if previous_log else None,
+        day_weights={ex["id"]: weights_final[ex["id"]] for ex in day["exercises"]},
     )
     if not saved:
         return "Отчёт за сегодня уже принят. Для правок начни сообщение со слова «Исправление:»."

@@ -4,13 +4,16 @@
 («Свой вес»), подходы диапазоном («3-4») и т. п., а база ожидает числа.
 """
 
+import datetime
 import json
 import logging
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
-from core import balance, exercises_db, llm, weights
-from core.prompt import CUSTOM_PROGRAM_PROMPT, build_adjustment_prompt, build_generation_prompt
+from core import balance, exercises_db, llm, progress, weights
+from core.prompt import (
+    CUSTOM_PROGRAM_PROMPT, build_adjustment_prompt, build_generation_prompt, build_rebuild_prompt,
+)
 from db import database as db
 
 log = logging.getLogger("trainer-bot.generator")
@@ -138,8 +141,8 @@ def _balance_feedback(issues: list) -> str:
     )
 
 
-def _check_balance(prog: dict, profile: dict, equipment: list) -> list:
-    available = balance.available_buckets_for(equipment, profile["injuries"], profile["allow_axial"])
+def _check_balance(prog: dict, profile: dict, equipment: list, excluded_ids: Iterable[str] = ()) -> list:
+    available = balance.available_buckets_for(equipment, profile["injuries"], profile["allow_axial"], excluded_ids)
     return balance.analyze(
         prog, profile.get("muscle_focus"), profile.get("muscle_skip"), available_buckets=available
     )["issues"]
@@ -154,11 +157,13 @@ def generate_program_for_user(user_id: int) -> dict:
     if profile is None:
         raise ValueError("Профиль пользователя не найден — анкета не завершена")
     equipment = db.get_user_equipment(user_id)
+    excluded_ids = _excluded_ids(db.get_exclusions(user_id, datetime.date.today().isoformat()))
 
     library_text = exercises_db.format_library_summary_for_prompt(
         available_equipment=equipment,
         injuries=profile["injuries"],
         allow_axial=profile["allow_axial"],
+        exclude_ids=excluded_ids,
     )
     messages = [
         {"role": "system", "content": build_generation_prompt(profile, equipment, library_text)},
@@ -168,7 +173,7 @@ def generate_program_for_user(user_id: int) -> dict:
     raw = llm.chat_json(messages, temperature=0.4, max_tokens=5000)
     prog = normalize_program(raw, weights_range)
 
-    issues = _check_balance(prog, profile, equipment)
+    issues = _check_balance(prog, profile, equipment, excluded_ids)
     if issues:
         log.info("Перекосы в программе пользователя %s: %s — прошу модель исправить", user_id, issues)
         retry_messages = messages + [
@@ -177,11 +182,117 @@ def generate_program_for_user(user_id: int) -> dict:
         ]
         try:
             fixed = normalize_program(llm.chat_json(retry_messages, temperature=0.3, max_tokens=5000), weights_range)
-            if len(_check_balance(fixed, profile, equipment)) < len(issues):
+            if len(_check_balance(fixed, profile, equipment, excluded_ids)) < len(issues):
                 prog = fixed
         except (llm.LLMError, ValueError) as exc:  # исправление не вышло — остаёмся с первой версией
             log.warning("Исправление перекоса не удалось: %s", exc)
+    return _strip_excluded(prog, db.get_exclusions(user_id, datetime.date.today().isoformat()))
+
+
+def _excluded_ids(exclusions: List[Dict[str, Any]]) -> set:
+    return {e["exercise_id"] for e in exclusions if e.get("exercise_id")}
+
+
+def _exclusions_text(exclusions: List[Dict[str, Any]]) -> str:
+    lines = []
+    for e in exclusions:
+        ident = f" [{e['exercise_id']}]" if e.get("exercise_id") else ""
+        reason = f" — {e['reason']}" if e.get("reason") else ""
+        lines.append(f"- {e['exercise_name']}{ident}{reason}")
+    return "\n".join(lines)
+
+
+def _is_excluded(ex: Dict[str, Any], exclusions: List[Dict[str, Any]]) -> bool:
+    keys = {e["exercise_key"] for e in exclusions}
+    return db.exercise_key(ex.get("exercise_id"), ex.get("exercise_name")) in keys or \
+        (ex.get("exercise_id") in _excluded_ids(exclusions))
+
+
+def _excluded_names_in(prog: dict, exclusions: List[Dict[str, Any]]) -> List[str]:
+    return [ex["exercise_name"] for d in prog["days"] for ex in d["exercises"] if _is_excluded(ex, exclusions)]
+
+
+def _strip_excluded(prog: dict, exclusions: List[Dict[str, Any]]) -> dict:
+    """Последняя гарантия: исключённых упражнений в программе нет, даже если модель их вернула."""
+    if not exclusions:
+        return prog
+    for day in prog["days"]:
+        kept = [ex for ex in day["exercises"] if not _is_excluded(ex, exclusions)]
+        if not kept:
+            raise ValueError(f"В дне «{day['day_name']}» остались бы одни исключённые упражнения")
+        day["exercises"] = kept
     return prog
+
+
+def _parse_exclusions(raw_list: Any, today: datetime.date) -> List[Dict[str, Any]]:
+    """Исключения из ответа модели: id проверяется по библиотеке, срок (недели) превращается в дату."""
+    result = []
+    for item in (raw_list if isinstance(raw_list, list) else [])[:10]:
+        if not isinstance(item, dict):
+            continue
+        ex_id = item.get("exercise_id")
+        ex_id = ex_id if isinstance(ex_id, str) and ex_id in exercises_db.EXERCISES_BY_ID else None
+        name = _strip_markdown(item.get("exercise_name"))
+        if not name and ex_id:
+            name = exercises_db.EXERCISES_BY_ID[ex_id]["name"]
+        if not name:
+            continue
+        weeks = _first_number(item.get("weeks"))
+        expires = (today + datetime.timedelta(weeks=min(int(weeks), 52))).isoformat() if weeks and weeks >= 1 else None
+        result.append({
+            "exercise_id": ex_id,
+            "exercise_name": exercises_db.EXERCISES_BY_ID[ex_id]["name"] if ex_id else name,
+            "reason": _strip_markdown(item.get("reason"))[:200] or None,
+            "expires_on": expires,
+        })
+    return result
+
+
+def _carry_weights(prog: Dict[str, Any], current: Dict[str, Any], keep_day_names: bool) -> List[Dict[str, Any]]:
+    """
+    Переносит рабочие веса из текущей программы в новую по названию и id упражнения (а не по тому, что вернула модель).
+    keep_day_names — дни новой программы встают на места прежних и получают их названия (по ним ведётся цикл
+    тренировок). Возвращает упражнения, которых раньше в программе не было (у них вес пока от модели).
+    """
+    old_weights: Dict[str, Dict[str, float]] = {
+        d["day_name"]: {_ex_key(ex): ex["target_weight"] for ex in d["exercises"]} for d in current["days"]
+    }
+    all_weights = {k: w for d in old_weights.values() for k, w in d.items()}
+    # Для упражнений-вариантов имя берётся из библиотеки (могло измениться), поэтому вес ищем ещё и по id
+    old_by_id: Dict[str, Dict[str, float]] = {
+        d["day_name"]: {ex["exercise_id"]: ex["target_weight"] for ex in d["exercises"] if ex.get("exercise_id")}
+        for d in current["days"]
+    }
+    all_by_id = {k: w for d in old_by_id.values() for k, w in d.items()}
+    new_exercises: List[Dict[str, Any]] = []
+    for i, new_day in enumerate(prog["days"]):
+        old_day = current["days"][i] if keep_day_names and i < len(current["days"]) else None
+        if old_day:
+            new_day["day_name"] = old_day["day_name"]
+        for ex in new_day["exercises"]:
+            key = _ex_key(ex)
+            if old_day and key in old_weights[old_day["day_name"]]:
+                ex["target_weight"] = old_weights[old_day["day_name"]][key]
+            elif key in all_weights:
+                ex["target_weight"] = all_weights[key]
+            elif old_day and ex.get("exercise_id") in old_by_id[old_day["day_name"]]:
+                ex["target_weight"] = old_by_id[old_day["day_name"]][ex["exercise_id"]]
+            elif ex.get("exercise_id") in all_by_id:
+                ex["target_weight"] = all_by_id[ex["exercise_id"]]
+            else:
+                new_exercises.append(ex)
+    return new_exercises
+
+
+def _fix_new_weights(prog: Dict[str, Any], new_exercises: List[Dict[str, Any]], weights_range: Optional[dict]) -> None:
+    """Вес новых упражнений: от модели, но проверенный по родственным упражнениям, которые атлет уже делает."""
+    known: Dict[str, float] = {}
+    for d in prog["days"]:
+        for ex in d["exercises"]:
+            if ex.get("exercise_id") and ex["target_weight"] > 0 and not any(ex is n for n in new_exercises):
+                known[ex["exercise_id"]] = ex["target_weight"]
+    for ex in new_exercises:
+        ex["target_weight"] = weights.sanitize_new_weight(ex, ex["target_weight"], known, weights_range)
 
 
 def _program_json_for_model(prog: Dict[str, Any]) -> str:
@@ -210,25 +321,44 @@ def _ex_key(ex: Dict[str, Any]) -> str:
     return re.sub(r"\s+", " ", (ex.get("exercise_name") or "").lower().replace("ё", "е")).strip()
 
 
-def adjust_program(user_id: int, request: str) -> Dict[str, Any]:
+def _adjust_feedback(issues: list) -> str:
+    return (
+        "После этой правки в программе появились перекосы:\n- " + "\n- ".join(issues) + "\n\n"
+        "Выполни пожелание атлета, но устрани эти перекосы (перераспредели подходы, замени или добавь упражнения), "
+        "сохранив число дней, названия дней и всё, чего пожелание не касается. "
+        "Верни ПОЛНЫЙ ответ в том же JSON-формате (status, message, overview, exclude, days)."
+    )
+
+
+def adjust_program(user_id: int, request: str, today: Optional[datetime.date] = None) -> Dict[str, Any]:
     """
     Правка активной программы по пожеланию атлета. Возвращает
-    {"status": "applied"|"partial"|"declined"|"unclear", "message": str, "program": dict | None}.
-    program (нормализованная, с прежними названиями дней и текущими весами) есть только при applied/partial.
-    Бросает ValueError / llm.LLMError.
+    {"status": "applied"|"partial"|"declined"|"unclear", "message": str, "program": dict | None, "exclude": list}.
+    program (нормализованная, с прежними названиями дней и текущими весами) есть только при applied/partial;
+    exclude — упражнения, которые атлет не может/не хочет делать (их надо запомнить: db.add_exclusions).
+    После правки проверяется баланс: если она ломает его сильнее, чем было, модель получает один шанс исправить,
+    иначе правка отклоняется. Бросает ValueError / llm.LLMError.
     """
     profile = db.get_user_profile(user_id)
     current = db.get_active_program(user_id)
     if profile is None or current is None:
         raise ValueError("Нет профиля или активной программы")
+    today = today or datetime.date.today()
     equipment = db.get_user_equipment(user_id)
+    exclusions = db.get_exclusions(user_id, today.isoformat())
+    excluded_ids = _excluded_ids(exclusions)
     library_text = exercises_db.format_library_summary_for_prompt(
-        available_equipment=equipment, injuries=profile["injuries"], allow_axial=profile["allow_axial"]
+        available_equipment=equipment, injuries=profile["injuries"], allow_axial=profile["allow_axial"],
+        exclude_ids=excluded_ids,
+    )
+    excl_block = (
+        "\nИСКЛЮЧЁННЫЕ УПРАЖНЕНИЯ (атлет не может или не хочет их делать, не ставь их):\n" + _exclusions_text(exclusions) + "\n"
+        if exclusions else ""
     )
     request = request.strip()[:MAX_ADJUSTMENT_CHARS]
     messages = [
         {"role": "system", "content": build_adjustment_prompt(
-            profile, equipment, library_text, _program_json_for_model(current), request)},
+            profile, equipment, library_text, _program_json_for_model(current), request, exclusions_text=excl_block)},
         {"role": "user", "content": f"Пожелание атлета: {request}\nОтвет — JSON."},
     ]
     raw = llm.chat_json(messages, temperature=0.3, max_tokens=5000)
@@ -236,46 +366,168 @@ def adjust_program(user_id: int, request: str) -> Dict[str, Any]:
     status = str(raw.get("status") or "").strip().lower()
     message = _strip_markdown(raw.get("message"))
     if status in ("declined", "unclear"):
-        return {"status": status, "message": message or "Не получилось применить это пожелание. Опиши, пожалуйста, подробнее.", "program": None}
+        return {"status": status, "message": message or "Не получилось применить это пожелание. Опиши, пожалуйста, подробнее.",
+                "program": None, "exclude": []}
     if status not in ("applied", "partial"):
         raise ValueError(f"Неожиданный status от модели: {status!r}")
 
     raw.setdefault("title", current["title"])
-    prog = normalize_program(raw, profile.get("weights_range"))
+    wr = profile.get("weights_range")
+    prog = normalize_program(raw, wr)
+    declined = {
+        "status": "declined", "program": None, "exclude": [],
+        "message": "Число тренировочных дней в программе я менять не могу — оно задаётся расписанием. "
+                   "Чтобы изменить его, напиши «Условия: хочу N дня в неделю» (или пришли /schedule), и я пересоберу программу.",
+    }
     if len(prog["days"]) != len(current["days"]):
-        return {
-            "status": "declined",
-            "message": "Число тренировочных дней в программе я менять не могу — оно задаётся расписанием. "
-                       "Чтобы изменить его, пришли /schedule, а потом пересобери программу: /generate да.",
-            "program": None,
-        }
+        return declined
 
+    # Баланс после правки: она не должна ухудшать картину по сравнению с тем, что было
+    issues_before = _check_balance(current, profile, equipment, excluded_ids)
+    issues = _check_balance(prog, profile, equipment, excluded_ids)
+    if len(issues) > len(issues_before):
+        log.info("Правка пользователя %s внесла перекосы: %s — прошу модель исправить", user_id, issues)
+        retry = messages + [
+            {"role": "assistant", "content": json.dumps(raw, ensure_ascii=False)},
+            {"role": "user", "content": _adjust_feedback(issues)},
+        ]
+        try:
+            raw2 = llm.chat_json(retry, temperature=0.2, max_tokens=5000)
+            status2 = str(raw2.get("status") or "").strip().lower()
+            if status2 in ("applied", "partial"):
+                raw2.setdefault("title", current["title"])
+                fixed = normalize_program(raw2, wr)
+                if len(fixed["days"]) == len(current["days"]) and len(_check_balance(fixed, profile, equipment, excluded_ids)) < len(issues):
+                    raw, prog, status, message = raw2, fixed, status2, _strip_markdown(raw2.get("message")) or message
+                    issues = _check_balance(prog, profile, equipment, excluded_ids)
+        except (llm.LLMError, ValueError) as exc:
+            log.warning("Исправление перекоса после правки не удалось: %s", exc)
+        if len(issues) > len(issues_before):
+            return {
+                "status": "declined", "program": None, "exclude": [],
+                "message": "Такая правка нарушила бы баланс программы: " + "; ".join(issues[:3]) + ". "
+                           "Я оставил программу прежней. Попробуй сформулировать иначе, например, «чуть больше» вместо «убери совсем».",
+            }
+
+    prog = _strip_excluded(prog, exclusions)
     # Дни — на тех же местах и с теми же названиями (по ним ведётся цикл тренировок и история отчётов);
     # у упражнений, которые остались в программе, сохраняется текущий рабочий вес.
-    old_weights: Dict[str, Dict[str, float]] = {
-        d["day_name"]: {_ex_key(ex): ex["target_weight"] for ex in d["exercises"]} for d in current["days"]
-    }
-    all_weights = {k: w for d in old_weights.values() for k, w in d.items()}
-    # Для упражнений-вариантов имя теперь берётся из библиотеки (могло измениться), поэтому вес ищем ещё и по id
-    old_by_id: Dict[str, Dict[str, float]] = {
-        d["day_name"]: {ex["exercise_id"]: ex["target_weight"] for ex in d["exercises"] if ex.get("exercise_id")}
-        for d in current["days"]
-    }
-    all_by_id = {k: w for d in old_by_id.values() for k, w in d.items()}
-    for new_day, old_day in zip(prog["days"], current["days"]):
-        new_day["day_name"] = old_day["day_name"]
-        for ex in new_day["exercises"]:
-            key = _ex_key(ex)
-            if key in old_weights[old_day["day_name"]]:
-                ex["target_weight"] = old_weights[old_day["day_name"]][key]
-            elif key in all_weights:
-                ex["target_weight"] = all_weights[key]
-            elif ex.get("exercise_id") in old_by_id[old_day["day_name"]]:
-                ex["target_weight"] = old_by_id[old_day["day_name"]][ex["exercise_id"]]
-            elif ex.get("exercise_id") in all_by_id:
-                ex["target_weight"] = all_by_id[ex["exercise_id"]]
+    new_exercises = _carry_weights(prog, current, keep_day_names=True)
+    _fix_new_weights(prog, new_exercises, wr)
     prog["overview"] = prog["overview"] or current.get("overview")
-    return {"status": status, "message": message or "Готово, программа обновлена.", "program": prog}
+    return {"status": status, "message": message or "Готово, программа обновлена.", "program": prog,
+            "exclude": _parse_exclusions(raw.get("exclude"), today)}
+
+
+def _ex_names(prog: Dict[str, Any]) -> Dict[str, str]:
+    return {db.exercise_key(ex.get("exercise_id"), ex["exercise_name"]): ex["exercise_name"]
+            for d in prog["days"] for ex in d["exercises"]}
+
+
+def program_diff(old: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, List[str]]:
+    """Что поменялось между версиями программы (считает код, а не модель): добавленные и убранные упражнения."""
+    before, after = _ex_names(old), _ex_names(new)
+    return {
+        "added": [name for key, name in after.items() if key not in before],
+        "removed": [name for key, name in before.items() if key not in after],
+    }
+
+
+def _rebuild_feedback(issues: list) -> str:
+    return (
+        "Проверка пересобранной программы нашла проблемы:\n- " + "\n- ".join(issues) + "\n\n"
+        "Исправь программу: сохрани базу, формат и всё подходящее, устрани эти проблемы, укладываясь во время каждого дня. "
+        "Верни ПОЛНУЮ исправленную программу в том же JSON-формате, включая поля message и overview."
+    )
+
+
+def rebuild_program(
+    user_id: int,
+    reason: str,
+    kind: str = "refresh",
+    today: Optional[datetime.date] = None,
+    previous_goal: Optional[str] = None,
+    explicit_lifts: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """
+    Новая версия активной программы: плановое обновление (kind='refresh') или перестройка под изменившиеся условия
+    (kind='change'). Модель видит профиль, текущую программу, прогресс по отчётам и исключённые упражнения;
+    базовые движения остаются, подходы базы можно разделить между близкими вариантами, часть аксессуаров ротируется.
+    Рабочие веса переносит код. Возвращает {"program", "message", "added", "removed"}; ничего в БД не пишет
+    (сохраняет вызывающий: db.save_program с parent_program_id). Бросает ValueError / llm.LLMError.
+    explicit_lifts — силовые, которые атлет назвал сам ({"bench_press": 100}): они важнее истории отчётов.
+    """
+    current = db.get_active_program(user_id)
+    if db.get_user_profile(user_id) is None or current is None:
+        raise ValueError("Нет профиля или активной программы")
+    today = today or datetime.date.today()
+    progress.refresh_profile_base_lifts(user_id, skip=tuple(explicit_lifts or ()))  # силовые — из истории отчётов
+    profile = db.get_user_profile(user_id)
+    equipment = db.get_user_equipment(user_id)
+    exclusions = db.get_exclusions(user_id, today.isoformat())
+    excluded_ids = _excluded_ids(exclusions)
+    wr = profile.get("weights_range")
+
+    library_text = exercises_db.format_library_summary_for_prompt(
+        available_equipment=equipment, injuries=profile["injuries"], allow_axial=profile["allow_axial"],
+        exclude_ids=excluded_ids,
+    )
+    messages = [
+        {"role": "system", "content": build_rebuild_prompt(
+            profile, equipment, library_text, _program_json_for_model(current),
+            progress.summary_for_model(user_id, current, today), _exclusions_text(exclusions),
+            reason, kind=kind, previous_goal=previous_goal)},
+        {"role": "user", "content": "Пересобери программу. Ответ — JSON."},
+    ]
+    expected_days = len(profile.get("training_days") or []) or profile.get("days_per_week")
+
+    def issues_of(p: dict) -> list:
+        found = _check_balance(p, profile, equipment, excluded_ids)
+        found += [f"упражнение «{n}» атлет исключил — убери его" for n in _excluded_names_in(p, exclusions)]
+        if expected_days and len(p["days"]) != expected_days:
+            found.append(f"в программе {len(p['days'])} дн., а по расписанию нужно ровно {expected_days}")
+        return found
+
+    raw = llm.chat_json(messages, temperature=0.4, max_tokens=6000)
+    raw.setdefault("title", current["title"])
+    prog = normalize_program(raw, wr)
+    issues = issues_of(prog)
+    if issues:
+        log.info("Пересборка пользователя %s: проблемы %s — прошу модель исправить", user_id, issues)
+        retry = messages + [
+            {"role": "assistant", "content": json.dumps(raw, ensure_ascii=False)},
+            {"role": "user", "content": _rebuild_feedback(issues)},
+        ]
+        try:
+            raw2 = llm.chat_json(retry, temperature=0.3, max_tokens=6000)
+            raw2.setdefault("title", current["title"])
+            fixed = normalize_program(raw2, wr)
+            if len(issues_of(fixed)) < len(issues):
+                raw, prog = raw2, fixed
+        except (llm.LLMError, ValueError) as exc:
+            log.warning("Исправление пересобранной программы не удалось: %s", exc)
+    if expected_days and len(prog["days"]) != expected_days:
+        raise ValueError(f"Модель не уложилась в {expected_days} дн. по расписанию")
+
+    prog = _strip_excluded(prog, exclusions)
+    # Тот же состав дней — прежние названия на тех же местах (цикл тренировок продолжается без сброса)
+    new_exercises = _carry_weights(prog, current, keep_day_names=len(prog["days"]) == len(current["days"]))
+    # Силовые, названные атлетом, важнее истории: ставим их в соответствующие базовые упражнения
+    for lift, value in (explicit_lifts or {}).items():
+        ex_id = progress.BASE_LIFT_EXERCISES.get(lift)
+        for d in prog["days"]:
+            for ex in d["exercises"]:
+                if ex_id and ex.get("exercise_id") == ex_id:
+                    ex["target_weight"] = weights.snap_weight(float(value), weights.exercise_kind(ex), wr)
+                    new_exercises = [n for n in new_exercises if n is not ex]
+    _fix_new_weights(prog, new_exercises, wr)
+    prog["overview"] = prog["overview"] or current.get("overview")
+    diff = program_diff(current, prog)
+    return {
+        "program": prog,
+        "message": _strip_markdown(raw.get("message")) or "Программа обновлена под твои текущие результаты и условия.",
+        **diff,
+    }
 
 
 def parse_custom_program(user_id: int, raw_text: str) -> dict:

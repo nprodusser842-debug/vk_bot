@@ -184,6 +184,38 @@ def init_db():
         );
         """)
 
+        # 8. Упражнения, которые атлет не может или не хочет делать (травма, нет оборудования) — действуют при любой пересборке
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS exclusions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            exercise_key TEXT NOT NULL,            -- id из библиотеки, а для своих упражнений — нормализованное название
+            exercise_id TEXT,
+            exercise_name TEXT NOT NULL,
+            reason TEXT,
+            expires_on TEXT,                       -- YYYY-MM-DD; NULL — пока атлет сам не вернёт упражнение
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, exercise_key),
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+
+        # 9. История рабочих весов по отчётам: по ней видно динамику, застой и текущие силовые
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS weight_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            program_id INTEGER,
+            log_id INTEGER,                        -- отчёт, после которого вес стал таким (для «Исправления» запись пересоздаётся)
+            workout_date TEXT NOT NULL,
+            exercise_key TEXT NOT NULL,
+            exercise_id TEXT,
+            exercise_name TEXT NOT NULL,
+            weight REAL NOT NULL,                  -- рабочий вес на следующую тренировку после этого отчёта
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+
         # --- Миграция старых баз: добавляем недостающие колонки ---
         _ensure_column(cursor, "profiles", "sex", "TEXT")
         _ensure_column(cursor, "profiles", "days_per_week", "INTEGER")
@@ -199,7 +231,11 @@ def init_db():
         _ensure_column(cursor, "profiles", "muscle_focus", "TEXT DEFAULT '[]'")
         _ensure_column(cursor, "profiles", "muscle_skip", "TEXT DEFAULT '[]'")
         _ensure_column(cursor, "profiles", "muscle_prefs_text", "TEXT")
+        _ensure_column(cursor, "profiles", "sports_load", "TEXT DEFAULT '[]'")
+        _ensure_column(cursor, "profiles", "refresh_next_offer", "TEXT")
         _ensure_column(cursor, "programs", "overview", "TEXT")
+        _ensure_column(cursor, "programs", "parent_program_id", "INTEGER")
+        _ensure_column(cursor, "programs", "change_reason", "TEXT")
         _ensure_column(cursor, "workout_logs", "program_id", "INTEGER")
         _ensure_column(cursor, "workout_logs", "weights_before", "TEXT DEFAULT '{}'")
 
@@ -222,6 +258,13 @@ def init_db():
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_workout_logs_user_date
             ON workout_logs(user_id, workout_date)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_weight_history_lookup
+            ON weight_history(user_id, exercise_key, workout_date)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_weight_history_log ON weight_history(log_id)
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_reminder_log_lookup
@@ -274,6 +317,26 @@ def update_fsm_state(user_id: int, new_state: str, draft_update: Optional[Dict[s
             (new_state, json.dumps(draft, ensure_ascii=False), user_id),
         )
         return True
+
+
+def set_fsm(user_id: int, state: str, draft: Optional[Dict[str, Any]] = None) -> bool:
+    """Ставит состояние и ЗАМЕНЯЕТ черновик целиком (update_fsm_state, наоборот, дописывает поверх старого)."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE users SET fsm_state = ?, fsm_draft = ? WHERE user_id = ?",
+            (state, json.dumps(draft or {}, ensure_ascii=False), user_id),
+        )
+        return cursor.rowcount > 0
+
+
+def offer_refresh_state(user_id: int, draft: Dict[str, Any]) -> bool:
+    """Переводит ACTIVE-пользователя в ожидание ответа на предложение обновить программу; иначе (идёт анкета и т. п.) False."""
+    with get_connection(immediate=True) as conn:
+        cursor = conn.execute(
+            "UPDATE users SET fsm_state = 'CONFIRM_REFRESH', fsm_draft = ? WHERE user_id = ? AND fsm_state = 'ACTIVE'",
+            (json.dumps(draft, ensure_ascii=False), user_id),
+        )
+        return cursor.rowcount > 0
 
 
 def reset_fsm(user_id: int) -> None:
@@ -366,6 +429,9 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
             profile_data.get("raw_muscle_prefs"),
         ))
 
+        # Анкета пройдена заново: «другие нагрузки» теперь описаны текстом, прежний структурный список спорта неактуален
+        conn.execute("UPDATE profiles SET sports_load = '[]' WHERE user_id = ?", (user_id,))
+
         # 2. Сохраняем оборудование
         conn.execute("DELETE FROM user_equipment WHERE user_id = ?", (user_id,))
         conn.executemany(
@@ -402,6 +468,8 @@ def get_user_profile(user_id: int) -> Optional[Dict[str, Any]]:
         res["muscle_focus"] = _loads(res.get("muscle_focus"), [])
         res["muscle_skip"] = _loads(res.get("muscle_skip"), [])
         res["raw_muscle_prefs"] = res.get("muscle_prefs_text")
+        sports = _loads(res.get("sports_load"), [])
+        res["sports_load"] = [x for x in sports if isinstance(x, dict) and x.get("name")]
         return res
 
 
@@ -424,6 +492,35 @@ def set_reminders_enabled(user_id: int, enabled: bool) -> None:
         )
 
 
+_PROFILE_JSON_FIELDS = {"injuries", "base_lifts", "sports_load"}
+_PROFILE_FIELDS = {
+    "goal", "weight", "injuries", "allow_axial", "split_preference", "base_lifts",
+    "sports_load", "other_sports", "refresh_next_offer",
+}
+
+
+def update_profile_fields(user_id: int, fields: Dict[str, Any]) -> None:
+    """Точечно меняет поля профиля (только из белого списка); JSON-поля сериализуются сами."""
+    unknown = set(fields) - _PROFILE_FIELDS
+    if unknown:
+        raise ValueError(f"Недопустимые поля профиля: {sorted(unknown)}")
+    if not fields:
+        return
+    values = []
+    for key, value in fields.items():
+        if key in _PROFILE_JSON_FIELDS:
+            value = json.dumps(value, ensure_ascii=False)
+        elif key == "allow_axial":
+            value = 1 if value else 0
+        values.append(value)
+    assignments = ", ".join(f"{k} = ?" for k in fields)
+    with get_connection() as conn:
+        conn.execute(
+            f"UPDATE profiles SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+            (*values, user_id),
+        )
+
+
 def save_schedule(user_id: int, days: List[int], minutes_by_day: Dict[int, int]) -> None:
     """Меняет расписание тренировок в уже существующем профиле (дни недели 0=Пн..6=Вс + минуты по дням)."""
     days = sorted({int(d) for d in days})
@@ -435,6 +532,58 @@ def save_schedule(user_id: int, days: List[int], minutes_by_day: Dict[int, int])
             "session_minutes = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
             (json.dumps(days), json.dumps(minutes), len(days), avg, user_id),
         )
+
+
+# ==================== ИСКЛЮЧЁННЫЕ УПРАЖНЕНИЯ ====================
+
+def exercise_key(exercise_id: Optional[str], name: Optional[str]) -> str:
+    """Стабильный ключ упражнения: id из библиотеки, а для своих упражнений — нормализованное название."""
+    if exercise_id:
+        return str(exercise_id)
+    return " ".join(str(name or "").lower().replace("ё", "е").split())
+
+
+def add_exclusions(user_id: int, items: Iterable[Dict[str, Any]]) -> int:
+    """
+    Запоминает упражнения, которые нельзя ставить в программу. Элемент: {exercise_id, exercise_name, reason, expires_on}.
+    Повторное исключение того же упражнения обновляет причину и срок. Возвращает число обработанных записей.
+    """
+    count = 0
+    with get_connection(immediate=True) as conn:
+        for item in items:
+            name = str(item.get("exercise_name") or "").strip()
+            key = exercise_key(item.get("exercise_id"), name)
+            if not key or not name:
+                continue
+            conn.execute(
+                """
+                INSERT INTO exclusions (user_id, exercise_key, exercise_id, exercise_name, reason, expires_on)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, exercise_key) DO UPDATE SET
+                    reason = excluded.reason, expires_on = excluded.expires_on, exercise_name = excluded.exercise_name
+                """,
+                (user_id, key, item.get("exercise_id"), name[:120], (item.get("reason") or "")[:200] or None,
+                 item.get("expires_on")),
+            )
+            count += 1
+    return count
+
+
+def get_exclusions(user_id: int, today: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Действующие исключения (срок которых не истёк) в порядке добавления."""
+    with get_connection() as conn:
+        rows = conn.execute("SELECT * FROM exclusions WHERE user_id = ? ORDER BY id", (user_id,)).fetchall()
+    result = [dict(r) for r in rows]
+    if today:
+        result = [r for r in result if not r["expires_on"] or r["expires_on"] >= today]
+    return result
+
+
+def remove_exclusion(user_id: int, exclusion_id: int) -> bool:
+    with get_connection() as conn:
+        return conn.execute(
+            "DELETE FROM exclusions WHERE id = ? AND user_id = ?", (exclusion_id, user_id)
+        ).rowcount > 0
 
 
 # ==================== НАПОМИНАНИЯ О ТРЕНИРОВКАХ ====================
@@ -527,9 +676,12 @@ def save_program(
     source_type: str,
     days_data: List[Dict[str, Any]],
     overview: Optional[str] = None,
+    parent_program_id: Optional[int] = None,
+    change_reason: Optional[str] = None,
 ) -> int:
     """
     Сохраняет программу тренировок и делает её единственной активной.
+    parent_program_id / change_reason — если это новая версия прежней программы (пересборка): по ним работает откат.
     days_data — список дней, каждый день содержит:
     {
        "day_name": "День 1 (Грудь/Спина)",
@@ -564,8 +716,9 @@ def save_program(
         conn.execute("UPDATE programs SET is_active = 0 WHERE user_id = ? AND is_active = 1", (user_id,))
 
         cursor = conn.execute(
-            "INSERT INTO programs (user_id, title, source_type, is_active, overview) VALUES (?, ?, ?, 1, ?)",
-            (user_id, title.strip(), source_type, overview),
+            "INSERT INTO programs (user_id, title, source_type, is_active, overview, parent_program_id, change_reason) "
+            "VALUES (?, ?, ?, 1, ?, ?, ?)",
+            (user_id, title.strip(), source_type, overview, parent_program_id, change_reason),
         )
         program_id = cursor.lastrowid
 
@@ -631,6 +784,69 @@ def get_active_program(user_id: int) -> Optional[Dict[str, Any]]:
         return prog_data
 
 
+def get_program(program_id: int) -> Optional[Dict[str, Any]]:
+    """Программа по id (в том числе неактивная), сгруппированная по дням."""
+    with get_connection() as conn:
+        prog = conn.execute("SELECT * FROM programs WHERE id = ?", (program_id,)).fetchone()
+        if not prog:
+            return None
+        rows = conn.execute(
+            "SELECT * FROM program_exercises WHERE program_id = ? ORDER BY day_order, exercise_order, id",
+            (program_id,),
+        ).fetchall()
+    data = dict(prog)
+    days: Dict[Any, Dict[str, Any]] = {}
+    for r in rows:
+        key = (r["day_order"], r["day_name"])
+        days.setdefault(key, {"day_name": r["day_name"], "day_order": r["day_order"], "exercises": []})
+        days[key]["exercises"].append(dict(r))
+    data["days"] = sorted(days.values(), key=lambda x: x["day_order"])
+    return data
+
+
+def rollback_program(user_id: int, parent_weights: Optional[Dict[int, float]] = None) -> Optional[int]:
+    """
+    Возвращает предыдущую версию программы: текущая становится неактивной, её «родитель» — активной.
+    parent_weights {id строки program_exercises родителя: вес} — рабочие веса, накопленные с момента пересборки.
+    Возвращает id возвращённой программы или None, если откатывать нечего.
+    """
+    with get_connection(immediate=True) as conn:
+        cur = conn.execute(
+            "SELECT id, parent_program_id FROM programs WHERE user_id = ? AND is_active = 1", (user_id,)
+        ).fetchone()
+        if not cur or not cur["parent_program_id"]:
+            return None
+        parent = conn.execute(
+            "SELECT id FROM programs WHERE id = ? AND user_id = ?", (cur["parent_program_id"], user_id)
+        ).fetchone()
+        if not parent:
+            return None
+        conn.execute("UPDATE programs SET is_active = 0 WHERE id = ?", (cur["id"],))
+        conn.execute("UPDATE programs SET is_active = 1 WHERE id = ?", (parent["id"],))
+        for row_id, weight in (parent_weights or {}).items():
+            conn.execute(
+                "UPDATE program_exercises SET target_weight = ? WHERE id = ? AND program_id = ?",
+                (float(weight), int(row_id), parent["id"]),
+            )
+        return parent["id"]
+
+
+def first_program_date(user_id: int) -> Optional[str]:
+    """Дата (YYYY-MM-DD, UTC) самой первой программы пользователя: раньше неё тренировок по программе быть не могло."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT MIN(created_at) AS first FROM programs WHERE user_id = ?", (user_id,)).fetchone()
+    return str(row["first"])[:10] if row and row["first"] else None
+
+
+def count_logs(user_id: int, program_id: Optional[int] = None) -> int:
+    query, params = "SELECT COUNT(*) AS n FROM workout_logs WHERE user_id = ?", [user_id]
+    if program_id is not None:
+        query += " AND program_id = ?"
+        params.append(program_id)
+    with get_connection() as conn:
+        return conn.execute(query, params).fetchone()["n"]
+
+
 # ==================== ОТЧЁТЫ О ТРЕНИРОВКАХ ====================
 
 def has_submitted_on(user_id: int, date_str: str) -> bool:
@@ -639,7 +855,26 @@ def has_submitted_on(user_id: int, date_str: str) -> bool:
         row = conn.execute(
             "SELECT last_submission_date FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
-        return bool(row and row["last_submission_date"] == date_str)
+        if row and row["last_submission_date"] == date_str:
+            return True
+        return conn.execute(
+            "SELECT 1 FROM workout_logs WHERE user_id = ? AND workout_date = ? LIMIT 1", (user_id, date_str)
+        ).fetchone() is not None
+
+
+def get_cycle_log(user_id: int, prog: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Последний отчёт, от которого считается следующий день цикла: по этой программе, а у новой версии программы
+    без отчётов — по её предшественнице (цикл тренировок не должен сбрасываться на «День 1» при каждой пересборке).
+    """
+    log_row = get_last_log(user_id, program_id=prog["id"])
+    parent_id, hops = prog.get("parent_program_id"), 0
+    while log_row is None and parent_id and hops < 5:
+        log_row = get_last_log(user_id, program_id=parent_id)
+        with get_connection() as conn:
+            parent = conn.execute("SELECT parent_program_id FROM programs WHERE id = ?", (parent_id,)).fetchone()
+        parent_id, hops = (parent["parent_program_id"] if parent else None), hops + 1
+    return log_row
 
 
 def _log_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -677,6 +912,7 @@ def apply_report(
     updates: Dict[int, float],
     weights_before: Dict[int, float],
     replace_log_id: Optional[int] = None,
+    day_weights: Optional[Dict[int, float]] = None,
 ) -> bool:
     """
     Атомарно (одной транзакцией) принимает отчёт:
@@ -685,6 +921,7 @@ def apply_report(
       • применяет новые веса (updates: {id строки program_exercises: вес});
       • пишет или перезаписывает запись в workout_logs.
     weights_before — снимок весов всей программы ДО отчёта (нужен для будущего исправления).
+    day_weights — {id строки program_exercises: вес} упражнений ЭТОГО дня после отчёта: пишутся в историю весов.
     Возвращает False, если отчёт за эту дату уже принят (или исправляемой записи нет).
     """
     for w in list(updates.values()) + list(weights_before.values()):
@@ -695,13 +932,19 @@ def apply_report(
 
     with get_connection(immediate=True) as conn:
         if replace_log_id is None:
-            cursor = conn.execute(
-                "UPDATE users SET last_submission_date = ? "
-                "WHERE user_id = ? AND (last_submission_date IS NULL OR last_submission_date != ?)",
+            user_row = conn.execute("SELECT last_submission_date FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if user_row is None or user_row["last_submission_date"] == date_str:
+                return False
+            if conn.execute(
+                "SELECT 1 FROM workout_logs WHERE user_id = ? AND workout_date = ? LIMIT 1", (user_id, date_str)
+            ).fetchone():
+                return False  # за эту дату (в том числе «задним числом») отчёт уже есть
+            # отчёт за прошедшую тренировку не должен «откатывать» дату последнего отчёта назад
+            conn.execute(
+                "UPDATE users SET last_submission_date = ? WHERE user_id = ? "
+                "AND (last_submission_date IS NULL OR last_submission_date < ?)",
                 (date_str, user_id, date_str),
             )
-            if cursor.rowcount == 0:
-                return False
         else:
             old = conn.execute(
                 "SELECT weights_before FROM workout_logs WHERE id = ? AND user_id = ?",
@@ -722,15 +965,16 @@ def apply_report(
             )
 
         if replace_log_id is None:
-            conn.execute(
+            log_id = conn.execute(
                 """
                 INSERT INTO workout_logs
                 (user_id, workout_date, day_name, user_report, coach_reply, program_id, weights_before)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (user_id, date_str, day_name, report, reply, program_id, snapshot),
-            )
+            ).lastrowid
         else:
+            log_id = replace_log_id
             conn.execute(
                 """
                 UPDATE workout_logs
@@ -739,4 +983,55 @@ def apply_report(
                 """,
                 (day_name, report, reply, program_id, snapshot, replace_log_id, user_id),
             )
+            conn.execute("DELETE FROM weight_history WHERE log_id = ?", (replace_log_id,))
+
+        for row_id, weight in (day_weights or {}).items():
+            ex = conn.execute(
+                "SELECT exercise_id, exercise_name FROM program_exercises WHERE id = ? AND program_id = ?",
+                (int(row_id), program_id),
+            ).fetchone()
+            if ex is None:
+                continue
+            conn.execute(
+                """
+                INSERT INTO weight_history
+                (user_id, program_id, log_id, workout_date, exercise_key, exercise_id, exercise_name, weight)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, program_id, log_id, date_str, exercise_key(ex["exercise_id"], ex["exercise_name"]),
+                 ex["exercise_id"], ex["exercise_name"], float(weight)),
+            )
         return True
+
+
+def get_weight_history(user_id: int, since: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
+    """История рабочих весов {exercise_key: [{date, weight, name, exercise_id}, ...]} по возрастанию даты."""
+    query = "SELECT * FROM weight_history WHERE user_id = ?"
+    params: list = [user_id]
+    if since:
+        query += " AND workout_date >= ?"
+        params.append(since)
+    query += " ORDER BY workout_date, id"
+    result: Dict[str, List[Dict[str, Any]]] = {}
+    with get_connection() as conn:
+        for r in conn.execute(query, params).fetchall():
+            result.setdefault(r["exercise_key"], []).append(
+                {"date": r["workout_date"], "weight": r["weight"], "name": r["exercise_name"], "exercise_id": r["exercise_id"]}
+            )
+    return result
+
+
+# ==================== ПРЕДЛОЖЕНИЕ ОБНОВИТЬ ПРОГРАММУ ====================
+
+def get_refresh_candidates(today: str) -> List[int]:
+    """Активные атлеты с программой, которым сегодня уже можно (не слишком рано) предложить обновление."""
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT u.user_id AS user_id
+            FROM users u
+            JOIN profiles p ON p.user_id = u.user_id
+            JOIN programs g ON g.user_id = u.user_id AND g.is_active = 1
+            WHERE u.fsm_state = 'ACTIVE' AND u.is_active = 1
+              AND (p.refresh_next_offer IS NULL OR p.refresh_next_offer <= ?)
+        """, (today,)).fetchall()
+    return [r["user_id"] for r in rows]

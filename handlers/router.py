@@ -15,7 +15,7 @@ from typing import Callable, Deque, Dict, Optional, Tuple
 
 from core import coach, docs, generator, llm, technique
 from db import database as db
-from handlers import onboarding
+from handlers import changes, lifecycle, onboarding
 
 log = logging.getLogger("trainer-bot.router")
 
@@ -33,12 +33,22 @@ HELP_TEXT = (
     "• Если пропустил тренировку — так и напиши.\n"
     "• Ошиблся в отчёте — напиши «Исправление: ...» и что именно поправить.\n"
     "• Хочешь изменить программу — напиши «Правка: ...», например «Правка: больше упражнений на плечи» "
-    "или «Правка: замени становую на что-то полегче». Учту, если это безопасно и не нарушит баланс.\n\n"
+    "или «Правка: убери жим стоя, болит плечо». Учту, если это безопасно и не нарушит баланс, и запомню, "
+    "что это упражнение ставить не надо.\n"
+    "• Изменились условия — напиши «Условия: ...», например «Условия: набрал массу, хочу сушку», "
+    "«Условия: теперь 4 раза в неделю» или «Условия: начал бокс по вторникам и четвергам, тяжёлые спарринги». "
+    "Я уточню, что понял, и пересоберу программу: базу и рабочие веса сохраню.\n"
+    "• Отчёт не в тренировочный день по расписанию? Я спрошу, за какую тренировку он, — так веса растут честно.\n"
+    "• Примерно раз в 8 недель я сам предложу обновить программу, чтобы нагрузка оставалась свежей.\n\n"
     "Команды:\n"
     "/my_program — моя программа и текущие веса\n"
     "/generate — составить новую программу (заменит текущую)\n"
     "/technique — техника упражнения (список из твоей программы, номер или название)\n"
     "/adjust — пожелание по корректировке программы (или просто «Правка: ...»)\n"
+    "/update — сменить цель, вес, дни, сплит, добавить спорт (или «Условия: ...»)\n"
+    "/refresh — обновить программу для разнообразия (базу и веса сохраню)\n"
+    "/rollback — вернуть прежнюю версию программы\n"
+    "/exclusions — упражнения, которые я не ставлю; /include N — вернуть упражнение\n"
     "/reset — заново пройти анкету\n"
     "/schedule — изменить дни и длительность тренировок\n"
     "/reminders_off — выключить напоминания о тренировках\n"
@@ -146,6 +156,12 @@ def looks_like_adjustment(text: str) -> bool:
     return bool(ADJUST_WORDS_RE.search(low)) and not REPORT_WORDS_RE.search(low) and len(re.findall(r"\d+", low)) <= 1
 
 
+def _looks_like_skip(text: str) -> bool:
+    """«Пропустил тренировку» без чисел: ни весов, ни повторов — вопрос о дне не нужен (в базу такое не пишется)."""
+    low = text.lower().replace("ё", "е")
+    return bool(re.search(r"пропуст|пропущ|пропуск", low)) and not re.search(r"\d", low)
+
+
 def looks_like_report(text: str) -> bool:
     low = text.lower().replace("ё", "е")
     return bool(re.search(r"\d", low) or re.search(r"план|пропуск|пропуст|пропущ|исправлен", low))
@@ -223,11 +239,12 @@ def _adjust_program(user_id: int, request: str, now: datetime.datetime, send: Se
         return
     send("⏳ Смотрю, как это вписать в программу…")
     try:
-        result = generator.adjust_program(user_id, request)
+        result = generator.adjust_program(user_id, request, now.date())
         prog = result["program"]
         if prog is not None:
             current = db.get_active_program(user_id)
             db.update_program_content(current["id"], prog["title"], prog["days"], prog.get("overview"))
+            db.add_exclusions(user_id, result.get("exclude") or [])
     except (llm.LLMError, ValueError) as exc:
         log.error("Правка программы пользователя %s не удалась: %s", user_id, exc)
         send(ADJUST_FAIL_TEXT)
@@ -236,7 +253,11 @@ def _adjust_program(user_id: int, request: str, now: datetime.datetime, send: Se
         send(result["message"])
         return
     saved = db.get_active_program(user_id)
-    send(f"{result['message']}\n\n📎 Обновлённая программа — в файле ниже. Текущие рабочие веса сохранены.")
+    remembered = ""
+    if result.get("exclude"):
+        names = ", ".join(e["exercise_name"] for e in result["exclude"])
+        remembered = f"\n\n🚫 Запомнил: больше не ставлю в программу — {names}. Список и возврат — /exclusions."
+    send(f"{result['message']}{remembered}\n\n📎 Обновлённая программа — в файле ниже. Текущие рабочие веса сохранены.")
     _deliver_doc(
         coach.program_document(saved), send_file, send,
         fallback_text=coach.format_program_for_view(saved),
@@ -303,6 +324,16 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
         send(technique.technique_reply(text[len("/technique"):].strip(), db.get_active_program(user_id)))
     elif cmd == "/adjust":
         _adjust_program(user_id, text[len("/adjust"):].strip(), now, send, send_file)
+    elif cmd == "/update":
+        lifecycle.start_profile_change(user_id, text[len("/update"):].strip(), now, send, explicit=True)
+    elif cmd == "/refresh":
+        lifecycle.start_refresh(user_id, now, send)
+    elif cmd == "/rollback":
+        lifecycle.cmd_rollback(user_id, confirmed, now, send, send_file)
+    elif cmd == "/exclusions":
+        lifecycle.cmd_exclusions(user_id, now, send)
+    elif cmd == "/include":
+        lifecycle.cmd_include(user_id, text[len("/include"):], now, send)
     elif cmd == "/schedule":
         if db.get_user_profile(user_id) is None:
             send("Сначала нужна анкета. Напиши /reset и ответь на вопросы.")
@@ -341,6 +372,12 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
         send(HELP_TEXT)
         return
 
+    # 0. Ответ на вопрос бота (подтверждение смены условий, обновление программы, день отчёта)
+    if user["fsm_state"] in lifecycle.PENDING_STATES:
+        if lifecycle.handle_pending(user_id, text, user, now, send, send_file):
+            return
+        user = db.get_or_create_user(user_id)  # ожидание снято — сообщение обрабатывается как обычно
+
     # 1. Анкета
     if user["fsm_state"] != "ACTIVE":
         _onboarding(user_id, text, user, now, send, send_file)
@@ -349,6 +386,12 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
     # 2. Команды
     if text.startswith("/"):
         _command(user_id, text, now, send, send_file)
+        return
+
+    # 2b. Смена условий: «Условия: ...» (работает и без программы — профиль всё равно обновится)
+    change_text = lifecycle.extract_change(text)
+    if change_text is not None:
+        lifecycle.start_profile_change(user_id, change_text, now, send, explicit=True)
         return
 
     # 3. Нет программы (например, генерация не удалась): принимаем программу текстом
@@ -361,6 +404,10 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
 
     # 4. Пожелание по корректировке программы: «Правка: ...»; до первой тренировки — и без префикса
     request = extract_adjustment(text)
+    if request is None and lifecycle.looks_like_profile_change(text):
+        # «хочу сушку», «теперь 4 раза в неделю»: решает модель; если это не смена условий — сообщение идёт дальше как обычно
+        if lifecycle.start_profile_change(user_id, text, now, send, explicit=False):
+            return
     if request is None and looks_like_adjustment(text):
         prog = db.get_active_program(user_id)
         if prog and db.get_last_log(user_id, program_id=prog["id"]) is None:
@@ -376,10 +423,11 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
     if not looks_like_report(text):
         send(REPORT_HINT)
         return
-    if not _take_llm_slot(user_id, now.date().isoformat()):
-        send(DAILY_LIMIT_TEXT)
-        return
-    docs_out: list = []
-    send(clean_markdown(coach.process_workout_report(user_id, text, now, doc_out=docs_out)))
-    for doc in docs_out:
-        _deliver_doc(doc, send_file, send)
+    # Защита от «накрутки»: отчёт не в тренировочный день нужно привязать к тренировке по расписанию
+    is_correction = coach.is_correction(text)
+    if not is_correction and not _looks_like_skip(text):
+        options = coach.report_day_options(user_id, now)
+        if options is not None:
+            lifecycle.ask_report_day(user_id, text, options, now, send)
+            return
+    lifecycle.process_report(user_id, text, now, send, send_file)

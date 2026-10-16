@@ -181,10 +181,12 @@ def analyze(
     return {"sets": sets, "days": {b: len(v) for b, v in day_hits.items()}, "issues": issues}
 
 
-def available_buckets_for(equipment: Iterable[str], injuries: Iterable[str], allow_axial: bool) -> Set[str]:
-    """Группы, на которые у атлета есть хотя бы одно допустимое упражнение."""
+def available_buckets_for(
+    equipment: Iterable[str], injuries: Iterable[str], allow_axial: bool, exclude_ids: Optional[Iterable[str]] = None
+) -> Set[str]:
+    """Группы, на которые у атлета есть хотя бы одно допустимое (и не исключённое им) упражнение."""
     result: Set[str] = set()
-    for lib in exercises_db.get_available_exercises(equipment, injuries, allow_axial):
+    for lib in exercises_db.get_available_exercises(equipment, injuries, allow_axial, exclude_ids):
         b = bucket_of(lib)
         if b:
             result.add(b)

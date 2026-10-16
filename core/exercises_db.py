@@ -339,7 +339,27 @@ EXERCISE_LIBRARY = [
         "equipment": ["barbell", "squat_rack"],
         "axial_load": True,  # Высокая компрессия позвоночника
         "joint_stress": ["lower_back", "knees"],
-        "alternatives": ["leg_press", "hack_squat", "goblet_squat", "bulgarian_split_squat"],
+        "alternatives": ["leg_press", "hack_squat", "goblet_squat", "bulgarian_split_squat", "sumo_squat_barbell"],
+    },
+    {
+        "id": "sumo_squat_barbell",
+        "name": "Присед сумо со штангой (широкая стойка)",
+        "pattern": "knee_dominant",
+        "muscle_group": "Квадрицепсы / Ягодицы / Приводящие",
+        "equipment": ["barbell", "squat_rack"],
+        "axial_load": True,
+        "joint_stress": ["lower_back", "knees"],
+        "alternatives": ["back_squat", "sumo_squat_dumbbell", "leg_press", "goblet_squat"],
+    },
+    {
+        "id": "sumo_squat_dumbbell",
+        "name": "Присед сумо с гантелью (широкая стойка)",
+        "pattern": "knee_dominant",
+        "muscle_group": "Квадрицепсы / Ягодицы / Приводящие",
+        "equipment": ["dumbbells"],
+        "axial_load": False,
+        "joint_stress": ["knees"],
+        "alternatives": ["goblet_squat", "sumo_squat_barbell", "bulgarian_split_squat", "leg_press"],
     },
     {
         "id": "leg_press",
@@ -665,16 +685,19 @@ def get_available_exercises(
     available_equipment: Iterable[str],
     injuries: Optional[Iterable[str]] = None,
     allow_axial: bool = True,
+    exclude_ids: Optional[Iterable[str]] = None,
 ) -> list:
     """
     Возвращает список упражнений, которые:
     1. Можно выполнить на имеющемся оборудовании.
     2. Безопасны с точки зрения осевой нагрузки (если allow_axial=False, например при болях в пояснице).
     3. Не нагружают травмированные суставы (injuries: ['knees', 'shoulders', 'lower_back', ...]).
+    4. Не исключены атлетом (exclude_ids — id упражнений, которые он не может или не хочет делать).
     """
     equipment = set(available_equipment)
     inj = _normalize_injuries(injuries)
-    return [ex for ex in EXERCISE_LIBRARY if _is_usable(ex, equipment, inj, allow_axial)]
+    excluded = set(exclude_ids or ())
+    return [ex for ex in EXERCISE_LIBRARY if ex["id"] not in excluded and _is_usable(ex, equipment, inj, allow_axial)]
 
 
 def find_alternatives(
@@ -706,6 +729,7 @@ def format_library_summary_for_prompt(
     injuries: Optional[Iterable[str]] = None,
     allow_axial: bool = True,
     include_ids: bool = True,
+    exclude_ids: Optional[Iterable[str]] = None,
 ) -> str:
     """
     Генерирует компактную текстовую выжимку доступных упражнений для передачи в DeepSeek/LLM.
@@ -713,7 +737,7 @@ def format_library_summary_for_prompt(
     дробилась на десятки разрозненных групп). С include_ids=True модель возвращает id,
     которые можно однозначно проверить через EXERCISES_BY_ID.
     """
-    available = get_available_exercises(available_equipment, injuries, allow_axial)
+    available = get_available_exercises(available_equipment, injuries, allow_axial, exclude_ids)
     if not available:
         return "Нет доступных упражнений для заданного инвентаря и ограничений."
 

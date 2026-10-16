@@ -104,3 +104,49 @@ def fit_progression(
     if new_w > old_w and fitted <= old_w:
         fitted = max(fitted, next_up(old_w, kind, wr))
     return fitted
+
+
+# Новое упражнение, у которого ещё нет рабочего веса: оценка от родственного упражнения, которое атлет уже делает.
+# id нового -> [(id известного, коэффициент)]. Для гантелей вес — на ОДНУ гантель. Коэффициенты консервативные:
+# лучше начать легче, чем заставить новичка в упражнении тяжёлый вес — первый же отчёт поднимет его.
+RELATED_WEIGHT_RATIOS = {
+    "bench_press_dumbbells": [("bench_press_barbell", 0.38), ("incline_barbell_press", 0.4)],
+    "incline_dumbbell_press": [("incline_barbell_press", 0.38), ("bench_press_barbell", 0.32)],
+    "incline_barbell_press": [("bench_press_barbell", 0.8)],
+    "bench_press_barbell": [("bench_press_dumbbells", 2.3), ("incline_barbell_press", 1.2)],
+    "seated_dumbbell_press": [("overhead_press_barbell", 0.38), ("bench_press_barbell", 0.28)],
+    "overhead_press_barbell": [("seated_dumbbell_press", 2.3), ("bench_press_barbell", 0.6)],
+    "sumo_squat_barbell": [("back_squat", 0.8)],
+    "back_squat": [("sumo_squat_barbell", 1.2)],
+    "sumo_squat_dumbbell": [("goblet_squat", 1.1), ("back_squat", 0.3)],
+    "goblet_squat": [("sumo_squat_dumbbell", 0.9), ("back_squat", 0.27)],
+    "romanian_deadlift_dumbbells": [("romanian_deadlift_barbell", 0.4)],
+    "romanian_deadlift_barbell": [("romanian_deadlift_dumbbells", 2.4)],
+    "dumbbell_row_bench": [("barbell_row", 0.4)],
+    "barbell_row": [("dumbbell_row_bench", 2.2)],
+}
+MAX_ESTIMATE_DEVIATION = 1.6   # вес от модели, отличающийся от оценки больше чем в столько раз, считаем ошибкой модели
+
+
+def estimate_related_weight(ex_id: Optional[str], known: Dict[str, float]) -> Optional[float]:
+    """Оценка рабочего веса по родственному упражнению из known {id: вес}; None — оценить не от чего."""
+    for source_id, ratio in RELATED_WEIGHT_RATIOS.get(ex_id or "", []):
+        base = known.get(source_id)
+        if base and base > 0:
+            return round(base * ratio * 2) / 2
+    return None
+
+
+def sanitize_new_weight(
+    ex: Dict[str, Any], model_weight: float, known: Dict[str, float], wr: Optional[Dict[str, Any]]
+) -> float:
+    """
+    Вес НОВОГО упражнения: берём вес модели, но если он нулевой (хотя нужен вес) или в разы расходится с оценкой
+    от родственного упражнения — используем оценку. Результат подгоняется под оборудование атлета.
+    """
+    estimate = estimate_related_weight(ex.get("exercise_id"), known)
+    weight = model_weight
+    if estimate:
+        if not weight or weight > estimate * MAX_ESTIMATE_DEVIATION or weight < estimate / MAX_ESTIMATE_DEVIATION:
+            weight = estimate
+    return snap_weight(weight, exercise_kind(ex), wr) if weight else weight

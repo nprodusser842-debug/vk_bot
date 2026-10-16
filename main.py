@@ -37,9 +37,9 @@ import vk_api
 from vk_api.longpoll import VkEventType, VkLongPoll
 from vk_api.utils import get_random_id
 
-from core import reminders
+from core import refresh, reminders
 from db import database as db
-from handlers import router
+from handlers import lifecycle, router
 
 log = logging.getLogger("trainer-bot")
 
@@ -253,17 +253,25 @@ class Bot:
                 now = datetime.datetime.now(TZ)
                 if last_date != now.date():
                     last_date, sent_hours_today = now.date(), set()
-                if now.hour == reminders.EVENING_HOUR and "evening" not in sent_hours_today:
-                    count = reminders.send_evening_reminders(now, self.send)
-                    log.info("Вечерние напоминания отправлены: %d", count)
-                    sent_hours_today.add("evening")
-                if now.hour == reminders.MORNING_HOUR and "morning" not in sent_hours_today:
-                    count = reminders.send_morning_reminders(now, self.send)
-                    log.info("Утренние напоминания отправлены: %d", count)
-                    sent_hours_today.add("morning")
+                self._reminder_tick(now, sent_hours_today)
             except Exception:
                 log.exception("Ошибка в цикле напоминаний")
             self._stop_event.wait(REMINDER_CHECK_INTERVAL)
+
+    def _reminder_tick(self, now: datetime.datetime, sent_hours_today: set) -> None:
+        """Одна проверка по расписанию рассылок: вечернее и утреннее напоминания, предложение обновить программу."""
+        if now.hour == reminders.EVENING_HOUR and "evening" not in sent_hours_today:
+            count = reminders.send_evening_reminders(now, self.send)
+            log.info("Вечерние напоминания отправлены: %d", count)
+            sent_hours_today.add("evening")
+        if now.hour == reminders.MORNING_HOUR and "morning" not in sent_hours_today:
+            count = reminders.send_morning_reminders(now, self.send)
+            log.info("Утренние напоминания отправлены: %d", count)
+            sent_hours_today.add("morning")
+        if now.hour == refresh.OFFER_HOUR and "refresh" not in sent_hours_today:
+            count = refresh.send_refresh_offers(now, self.send, lifecycle.refresh_offer_keyboard())
+            log.info("Предложения обновить программу отправлены: %d", count)
+            sent_hours_today.add("refresh")
 
     # ---------- основной цикл ----------
 
