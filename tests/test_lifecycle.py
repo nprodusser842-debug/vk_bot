@@ -515,6 +515,18 @@ class RefreshTest(LifecycleCase):
         db.set_fsm(UID, "ACTIVE", {})
         self.assertEqual(self.offer()[0], 0)                    # повторно в тот же день / ближайшие две недели — нет
 
+    def test_ignored_offer_repeats_weekly_not_daily(self):
+        self.assertEqual(refresh.REMIND_EVERY_DAYS, 7)
+        self.age_program()
+        days_sent = []
+        for offset in range(30):                             # атлет предложения игнорирует
+            now = self.EVENING + datetime.timedelta(days=offset)
+            if refresh.send_refresh_offers(now, lambda uid, text, kb=None: None, "KB"):
+                days_sent.append(offset)
+            db.set_fsm(UID, "ACTIVE", {})
+        self.assertEqual(days_sent, [0, 7, 14, 21, 28])
+        self.assertIn("через неделю", refresh.offer_text(None))
+
     def test_athlete_in_another_dialog_is_not_interrupted(self):
         self.age_program()
         db.set_fsm(UID, "EDIT_SCHEDULE", {})

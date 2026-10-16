@@ -298,7 +298,7 @@ def _handle_refresh_state(user_id: int, text: str, user: Dict[str, Any], now: da
     if re.match(r"^(?:позже|потом|не сейчас|напомни\w*)\W*$", low):
         db.set_fsm(user_id, "ACTIVE", {})
         refresh.snooze(user_id, now.date(), refresh.SNOOZE_LATER_DAYS)
-        send("Хорошо, напомню через пару недель. Если захочешь раньше — команда /refresh.")
+        send(f"Хорошо, напомню {refresh.remind_phrase()}. Если захочешь раньше — команда /refresh.")
         return True
     if changes.is_no(text):
         db.set_fsm(user_id, "ACTIVE", {})
