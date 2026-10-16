@@ -1147,6 +1147,33 @@ class PlanOnlyInFileTest(DbTestCase):
         router.handle_message(74, "/my_program", NOW, lambda t, k=None: texts.append(t), lambda n, d: files.append(n))
         self.assertEqual((texts, files), ([], ["Тест.docx"]))
 
+    def test_next_workout_is_only_the_upcoming_day(self):
+        self.make_user_with_program(75)
+        texts, files = [], []
+        router.handle_message(75, "/next_workout", NOW, lambda t, k=None: texts.append(t), lambda n, d: files.append(n))
+        self.assertEqual((texts, files), ([], ["День 1.docx"]))  # отчётов нет — ближайший день первый
+        doc = coach.next_workout_document(75, db.get_active_program(75))
+        self.assertIn("Жим лёжа", doc["fallback_text"])
+        self.assertNotIn("Присед", doc["fallback_text"])
+
+    def test_next_workout_follows_cycle_and_falls_back_to_text(self):
+        self.make_user_with_program(76)
+        with mock.patch.object(llm, "chat_json", return_value={
+            "status": "ok", "day_name": "День 1", "message": "Ок", "updates": []}):
+            router.handle_message(76, "жим 80 3х8", NOW, lambda t, k=None: None, lambda n, d: None)
+        texts = []
+        router.handle_message(76, "/next", DAY2, lambda t, k=None: texts.append(t))  # файла нет — план текстом
+        self.assertEqual(len(texts), 1)
+        self.assertIn("Присед", texts[0])
+        self.assertNotIn("Подтягивания", texts[0])
+
+    def test_next_workout_without_program(self):
+        db.get_or_create_user(77)
+        db.finish_onboarding(77, {"goal": "hypertrophy", "age": 30, "height": 180, "weight": 80, "sex": "male"}, ["bodyweight"])
+        texts = []
+        router.handle_message(77, "/next_workout", NOW, lambda t, k=None: texts.append(t))
+        self.assertEqual(texts, [coach.NO_PROGRAM_TEXT])
+
 
 class LibraryTest(unittest.TestCase):
     def test_library_valid_and_prompt_built(self):

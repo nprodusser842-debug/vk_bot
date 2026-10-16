@@ -257,6 +257,13 @@ def _plan_document(title: str, day: Dict[str, Any], weights: Dict[int, float]) -
     }
 
 
+def next_workout_document(user_id: int, prog: Dict[str, Any]) -> Dict[str, Any]:
+    """Ближайшая тренировка по циклу (следующий день после последнего отчёта) с текущими рабочими весами."""
+    day = _day_by_name(prog, expected_day_name(prog, db.get_cycle_log(user_id, prog)))
+    current = {ex["id"]: ex["target_weight"] for ex in day["exercises"]}
+    return _plan_document("Ближайшая тренировка", day, current)
+
+
 REPORT_BACK_DAYS = 6    # отчёт «за прошедшую тренировку» принимаем не дальше чем на столько дней назад
 REPORT_AHEAD_DAYS = 2   # и за тренировку, которую атлет сделал раньше срока, — не дальше чем на столько вперёд
 

@@ -42,6 +42,7 @@ HELP_TEXT = (
     "• Примерно раз в 8 недель я сам предложу обновить программу, чтобы нагрузка оставалась свежей.\n\n"
     "Команды:\n"
     "/my_program — моя программа и текущие веса\n"
+    "/next_workout (или /next) — только ближайшая тренировка с текущими весами\n"
     "/generate — составить новую программу (заменит текущую)\n"
     "/technique — техника упражнения (список из твоей программы, номер или название)\n"
     "/adjust — пожелание по корректировке программы (или просто «Правка: ...»)\n"
@@ -307,6 +308,13 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
         if prog:
             # программа — в Word-файле; текстом она уходит, только если файл отправить не удалось
             _deliver_doc(coach.program_document(prog), send_file, send, fallback_text=coach.format_program_for_view(prog))
+        else:
+            send(coach.NO_PROGRAM_TEXT)
+    elif cmd in ("/next_workout", "/next"):
+        prog = db.get_active_program(user_id)
+        if prog:
+            # только ближайшая тренировка (в файле); текстом — если файл отправить не удалось
+            _deliver_doc(coach.next_workout_document(user_id, prog), send_file, send)
         else:
             send(coach.NO_PROGRAM_TEXT)
     elif cmd == "/generate":

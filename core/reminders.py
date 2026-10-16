@@ -62,7 +62,7 @@ def build_morning_text(user_id: int, weekday: int) -> str:
     day_part = f": {day}" if day else ""
     return (
         f"☀️ Сегодня тренировка{day_part}{_minutes_hint(user_id, weekday)}. "
-        "Программа — по команде /my_program. После тренировки пришли отчёт, и я пересчитаю веса."
+        "Тренировка на сегодня — по команде /next_workout, вся программа — /my_program. После тренировки пришли отчёт, и я пересчитаю веса."
     )
 
 
