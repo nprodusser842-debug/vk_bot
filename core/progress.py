@@ -39,6 +39,39 @@ def stagnant_exercises(history: Dict[str, List[Dict[str, Any]]], min_sessions: i
     return result
 
 
+PLATEAU_SESSIONS = STAGNATION_SESSIONS   # с этого застоя шаг прибавки минимальный и предлагается смена упражнения
+PLATEAU_REPEAT_EVERY = 3                 # если застой тянется, предложение смены повторяем не каждый раз, а раз в столько отчётов
+
+
+def flat_streak(points: List[Dict[str, Any]]) -> int:
+    """Сколько последних отчётов подряд вес упражнения не рос (0 — веса нет или нет истории)."""
+    if not points or not points[-1]["weight"]:
+        return 0
+    streak = 1
+    for size in range(2, len(points) + 1):
+        tail = points[-size:]
+        if max(p["weight"] for p in tail) <= tail[0]["weight"]:
+            streak = size
+        else:
+            break
+    return streak
+
+
+def raised_last_time(points: List[Dict[str, Any]]) -> bool:
+    """Последний отчёт поднял вес этого упражнения (значит, следующий раз новичку и на больших весах — без повышения)."""
+    return len(points) >= 2 and points[-1]["weight"] > points[-2]["weight"]
+
+
+def in_plateau(points: List[Dict[str, Any]]) -> bool:
+    return flat_streak(points) >= PLATEAU_SESSIONS
+
+
+def plateau_offer_due(points: List[Dict[str, Any]]) -> bool:
+    """Пора предложить смену упражнения: при появлении застоя и затем раз в PLATEAU_REPEAT_EVERY отчётов."""
+    streak = flat_streak(points)
+    return streak >= PLATEAU_SESSIONS and (streak - PLATEAU_SESSIONS) % PLATEAU_REPEAT_EVERY == 0
+
+
 def trend_lines(history: Dict[str, List[Dict[str, Any]]], current: Optional[Dict[str, float]] = None) -> List[str]:
     """Строки «Жим лёжа: 70 → 85 кг (+15)» по упражнениям, у которых есть хотя бы две точки с весом."""
     stagnant = {s["name"] for s in stagnant_exercises(history)}

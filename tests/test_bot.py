@@ -94,9 +94,10 @@ class DbTestCase(unittest.TestCase):
         router._rate_hits.clear()
         router._rate_warned.clear()
 
-    def make_user_with_program(self, uid=1):
+    def make_user_with_program(self, uid=1, **profile):
         db.get_or_create_user(uid)
-        db.finish_onboarding(uid, {"goal": "hypertrophy", "age": 30, "height": 180, "weight": 80, "sex": "male"}, ["bodyweight", "barbell"])
+        db.finish_onboarding(uid, {"goal": "hypertrophy", "age": 30, "height": 180, "weight": 80, "sex": "male", **profile},
+                             ["bodyweight", "barbell"])
         db.save_program(uid, PROGRAM["title"], "custom", PROGRAM["days"])
 
 
@@ -261,7 +262,7 @@ class CoachTest(DbTestCase):
         self.assertIn("Жим лёжа | 82.5 кг", reply)
 
     def test_weight_jump_is_capped_and_zero_is_ignored(self):
-        self.make_user_with_program()
+        self.make_user_with_program(training_exp="intermediate")   # у новичка прибавка мягче (см. test_progression)
         self.report("жим", self.ok("День 1", [{"exercise_name": "Жим лёжа", "new_weight": 200}]))
         self.assertEqual(self.weights()[("День 1", "Жим лёжа")], 85.0)
 

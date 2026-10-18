@@ -284,14 +284,28 @@ def _carry_weights(prog: Dict[str, Any], current: Dict[str, Any], keep_day_names
     return new_exercises
 
 
-def _fix_new_weights(prog: Dict[str, Any], new_exercises: List[Dict[str, Any]], weights_range: Optional[dict]) -> None:
-    """Вес новых упражнений: от модели, но проверенный по родственным упражнениям, которые атлет уже делает."""
+def _fix_new_weights(
+    prog: Dict[str, Any],
+    new_exercises: List[Dict[str, Any]],
+    weights_range: Optional[dict],
+    history: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> None:
+    """
+    Вес новых упражнений: от модели, но проверенный по родственным упражнениям, которые атлет уже делает.
+    Если упражнение возвращается после замены (например, после плато) и по нему есть история, берём последний
+    результат атлета, чуть облегчённый, — модели угадывать тут не нужно.
+    """
     known: Dict[str, float] = {}
     for d in prog["days"]:
         for ex in d["exercises"]:
             if ex.get("exercise_id") and ex["target_weight"] > 0 and not any(ex is n for n in new_exercises):
                 known[ex["exercise_id"]] = ex["target_weight"]
     for ex in new_exercises:
+        points = (history or {}).get(db.exercise_key(ex.get("exercise_id"), ex.get("exercise_name")), [])
+        last = points[-1]["weight"] if points else 0
+        if last and last > 0:
+            ex["target_weight"] = weights.returning_weight(last, ex, weights_range)
+            continue
         ex["target_weight"] = weights.sanitize_new_weight(ex, ex["target_weight"], known, weights_range)
 
 
@@ -413,7 +427,7 @@ def adjust_program(user_id: int, request: str, today: Optional[datetime.date] = 
     # Дни — на тех же местах и с теми же названиями (по ним ведётся цикл тренировок и история отчётов);
     # у упражнений, которые остались в программе, сохраняется текущий рабочий вес.
     new_exercises = _carry_weights(prog, current, keep_day_names=True)
-    _fix_new_weights(prog, new_exercises, wr)
+    _fix_new_weights(prog, new_exercises, wr, db.get_weight_history(user_id))
     prog["overview"] = prog["overview"] or current.get("overview")
     return {"status": status, "message": message or "Готово, программа обновлена.", "program": prog,
             "exclude": _parse_exclusions(raw.get("exclude"), today)}
@@ -520,7 +534,7 @@ def rebuild_program(
                 if ex_id and ex.get("exercise_id") == ex_id:
                     ex["target_weight"] = weights.snap_weight(float(value), weights.exercise_kind(ex), wr)
                     new_exercises = [n for n in new_exercises if n is not ex]
-    _fix_new_weights(prog, new_exercises, wr)
+    _fix_new_weights(prog, new_exercises, wr, db.get_weight_history(user_id))
     prog["overview"] = prog["overview"] or current.get("overview")
     diff = program_diff(current, prog)
     return {

@@ -1005,7 +1005,7 @@ def apply_report(
 
 
 def get_weight_history(user_id: int, since: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
-    """История рабочих весов {exercise_key: [{date, weight, name, exercise_id}, ...]} по возрастанию даты."""
+    """История рабочих весов {exercise_key: [{date, weight, name, exercise_id, log_id}, ...]} по возрастанию даты."""
     query = "SELECT * FROM weight_history WHERE user_id = ?"
     params: list = [user_id]
     if since:
@@ -1016,7 +1016,8 @@ def get_weight_history(user_id: int, since: Optional[str] = None) -> Dict[str, L
     with get_connection() as conn:
         for r in conn.execute(query, params).fetchall():
             result.setdefault(r["exercise_key"], []).append(
-                {"date": r["workout_date"], "weight": r["weight"], "name": r["exercise_name"], "exercise_id": r["exercise_id"]}
+                {"date": r["workout_date"], "weight": r["weight"], "name": r["exercise_name"], "exercise_id": r["exercise_id"],
+                 "log_id": r["log_id"]}
             )
     return result
 

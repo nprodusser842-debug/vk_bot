@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from core import balance, docs, exercises_db, llm, technique, weights
+from core import balance, docs, exercises_db, llm, progress, technique, weights
 from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message, format_weights_constraint
 from db import database as db
 
@@ -191,13 +191,134 @@ def _coerce_weight(value: Any) -> Optional[float]:
     return round(w * 2) / 2  # кратно 0.5 кг
 
 
+BEGINNER_HINT_MARKER = "Если вес не идёт"
+BEGINNER_HINT = (
+    "💡 " + BEGINNER_HINT_MARKER + " — это нормально, особенно в начале. Возьми вес полегче (на 5–10%), закрой все повторы "
+    "чисто и с запасом в 2 повтора, и только потом повышай. Техника и стабильность важнее цифры на штанге."
+)
+MAX_PLATEAU_OFFERS = 2   # сколько упражнений с застоем разбираем в одном ответе
+
+
+def is_beginner(profile: Optional[Dict[str, Any]]) -> bool:
+    """Новичок — как и в промптах: нет данных об опыте считаем новичком (безопаснее)."""
+    return ((profile or {}).get("training_exp") or "beginner") == "beginner"
+
+
+def _ex_points(history: Optional[Dict[str, List[Dict[str, Any]]]], ex: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return (history or {}).get(db.exercise_key(ex.get("exercise_id"), ex["exercise_name"]), [])
+
+
+def _with_baselines(
+    history: Dict[str, List[Dict[str, Any]]],
+    prog: Dict[str, Any],
+    last_log: Optional[Dict[str, Any]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    В истории весов записан только вес ПОСЛЕ каждого отчёта, поэтому после первого отчёта не видно, поднялся ли вес.
+    Если в истории упражнения одна точка и она от последнего отчёта по этой программе, добавляем перед ней
+    вес до отчёта из снимка weights_before.
+    """
+    if not last_log:
+        return history
+    day = next((d for d in prog["days"] if d["day_name"] == last_log.get("day_name")), None)
+    if day is None:
+        return history
+    before = last_log.get("weights_before") or {}
+    result = dict(history)
+    for ex in day["exercises"]:
+        key = db.exercise_key(ex.get("exercise_id"), ex["exercise_name"])
+        points = history.get(key, [])
+        base = before.get(ex["id"])
+        if len(points) == 1 and points[0].get("log_id") == last_log["id"] and base and base > 0:
+            result[key] = [{**points[0], "weight": base, "log_id": None}] + points
+    return result
+
+
+def progress_notes(
+    prog: Dict[str, Any],
+    history: Optional[Dict[str, List[Dict[str, Any]]]],
+    beginner: bool,
+) -> str:
+    """Подсказки модели по упражнениям программы: застой, большой вес, повышение уже было в прошлый раз."""
+    lines: List[str] = []
+    seen = set()
+    for day in prog["days"]:
+        for ex in day["exercises"]:
+            key = db.exercise_key(ex.get("exercise_id"), ex["exercise_name"])
+            if key in seen or ex["target_weight"] <= 0:
+                continue
+            seen.add(key)
+            points = _ex_points(history, ex)
+            heavy = weights.is_heavy_weight(ex["target_weight"], weights.exercise_kind(ex))
+            raised = progress.raised_last_time(points)
+            if progress.in_plateau(points):
+                lines.append(
+                    f"- {ex['exercise_name']}: ЗАСТОЙ — вес не растёт {progress.flat_streak(points)} отчётов подряд. "
+                    "Повышай вес максимум на минимальный шаг; предложение заменить упражнение бот добавит сам, "
+                    "в message его не пиши."
+                )
+            elif (beginner or heavy) and raised:
+                lines.append(
+                    f"- {ex['exercise_name']}: вес повышали в прошлый раз — сейчас оставь прежним (повышаем не чаще раза в 2 тренировки)."
+                )
+            elif heavy:
+                lines.append(f"- {ex['exercise_name']}: большой вес — повышай только на минимальный доступный шаг.")
+    return "\n".join(lines)
+
+
+def plateau_offer_text(names_and_streaks: List[Tuple[str, int]]) -> str:
+    """Предложение сменить упражнение, в котором вес долго не растёт."""
+    parts = []
+    for name, streak in names_and_streaks[:MAX_PLATEAU_OFFERS]:
+        parts.append(
+            f"🔁 «{name}»: вес не растёт уже {streak} тренировок подряд — это плато, оно бывает у всех. "
+            f"Чтобы его пробить, замени упражнение на 4–6 недель близким вариантом на те же мышцы: напиши «Правка: замени {name}». "
+            f"Потом его можно вернуть: «Правка: верни {name}» — вес подберу от твоего последнего результата. "
+            "Шаг прибавки для него я уже уменьшил."
+        )
+    return "\n".join(parts)
+
+
+def report_hints(
+    day: Dict[str, Any],
+    weights_before: Dict[int, float],
+    weights_final: Dict[int, float],
+    history: Optional[Dict[str, List[Dict[str, Any]]]],
+    beginner: bool,
+    last_reply: Optional[str],
+) -> str:
+    """Дополнения к ответу тренера, которые считает код: смена упражнения при плато и подсказка новичку."""
+    offers: List[Tuple[str, int]] = []
+    held = False
+    for ex in day["exercises"]:
+        old_w, new_w = weights_before.get(ex["id"], ex["target_weight"]), weights_final.get(ex["id"], ex["target_weight"])
+        if old_w <= 0:
+            continue
+        points = _ex_points(history, ex)
+        if new_w <= old_w:
+            held = True
+            if progress.plateau_offer_due(points):
+                offers.append((ex["exercise_name"], progress.flat_streak(points) + 1))
+    parts = []
+    if offers:
+        parts.append(plateau_offer_text(offers))
+    if beginner and held and BEGINNER_HINT_MARKER not in (last_reply or ""):
+        parts.append(BEGINNER_HINT)
+    return "\n\n".join(parts)
+
+
 def _match_updates(
     day: Dict[str, Any],
     raw_updates: Any,
     weights_now: Dict[int, float],
     weights_range: Optional[Dict[str, Any]] = None,
+    history: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    beginner: bool = False,
 ) -> Dict[int, float]:
-    """Сопоставляет обновления модели с упражнениями дня и отбрасывает неправдоподобные значения."""
+    """
+    Сопоставляет обновления модели с упражнениями дня и отбрасывает неправдоподобные значения.
+    Прогрессия смягчается кодом: для новичков, на больших весах и при застое (см. weights.limit_progression).
+    """
     if not isinstance(raw_updates, list):
         return {}
     by_name = {_norm(ex["exercise_name"]): ex for ex in day["exercises"]}
@@ -216,6 +337,14 @@ def _match_updates(
         if old_w > 0 and new_w > old_w + MAX_WEIGHT_JUMP_KG:
             log.warning("Слишком большой скачок веса %s: %s -> %s, ограничиваю", ex["exercise_name"], old_w, new_w)
             new_w = old_w + MAX_WEIGHT_JUMP_KG
+        points = _ex_points(history, ex)
+        limited = weights.limit_progression(
+            ex, new_w, old_w, weights_range, beginner=beginner,
+            plateau=progress.in_plateau(points), raised_last_time=progress.raised_last_time(points),
+        )
+        if limited != new_w:
+            log.info("Прогрессия %s смягчена: %s -> %s", ex["exercise_name"], new_w, limited)
+            new_w = limited
         fitted = weights.fit_progression(ex, new_w, old_w, weights_range)
         if fitted != new_w:
             log.info("Вес %s подогнан под оборудование атлета: %s -> %s", ex["exercise_name"], new_w, fitted)
@@ -393,6 +522,16 @@ def process_workout_report(
     weights_constraint = None
     if profile:
         weights_constraint = format_weights_constraint(profile, db.get_user_equipment(user_id))
+    beginner = is_beginner(profile)
+    # История весов нужна для мягкой прогрессии (застой, повышение в прошлый раз); при исправлении
+    # точки исправляемого отчёта не считаем — иначе повышение «из-за него» заблокирует само себя
+    weight_history = db.get_weight_history(user_id)
+    if previous_log:
+        weight_history = {
+            k: [p for p in pts if p.get("log_id") != previous_log["id"]] for k, pts in weight_history.items()
+        }
+    last_logs = db.get_recent_logs(user_id, limit=2, program_id=prog["id"])
+    weight_history = _with_baselines(weight_history, prog, last_logs[0] if last_logs else None)
 
     messages = [
         {"role": "system", "content": COACH_SYSTEM_PROMPT},
@@ -404,6 +543,8 @@ def process_workout_report(
             history_text=history or None,
             previous_report=previous_log["user_report"] if previous_log else None,
             weights_constraint=weights_constraint,
+            athlete_level="новичок" if beginner else None,
+            progress_notes=progress_notes(prog, weight_history, beginner) or None,
         )},
     ]
 
@@ -449,9 +590,17 @@ def process_workout_report(
     # лимит скачка считаем от веса ДО отчёта
     updates = _spread_to_other_days(
         prog, day,
-        _match_updates(day, result.get("updates"), weights_before, profile.get("weights_range") if profile else None),
+        _match_updates(
+            day, result.get("updates"), weights_before, profile.get("weights_range") if profile else None,
+            history=weight_history, beginner=beginner,
+        ),
     )
     weights_final = {**weights_before, **updates}
+    # код дописывает то, что не должно зависеть от настроения модели: смена упражнения при плато и подсказка новичку
+    last_reply = next((l["coach_reply"] for l in last_logs if not previous_log or l["id"] != previous_log["id"]), None)
+    hints = report_hints(day, weights_before, weights_final, weight_history, beginner, last_reply)
+    if hints:
+        message = f"{message}\n\n{hints}"
 
     next_day = _day_by_name(prog, expected_day_name(prog, {"day_name": day["day_name"]}))
     # План следующей тренировки — только в Word-файле; в тексте он нужен лишь если файл отправить некому (doc_out нет)

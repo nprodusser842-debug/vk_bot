@@ -89,6 +89,71 @@ def next_up(weight: float, kind: Optional[str], wr: Optional[Dict[str, Any]]) ->
     return nxt if nxt > weight else round(nxt + step, 2)
 
 
+# ---------- Мягкая прогрессия: новички, большие веса, застой ----------
+HEAVY_BARBELL_KG = 100.0   # штанга / тренажёр / блок: от этого веса прибавки мельче и реже
+HEAVY_DUMBBELL_KG = 24.0   # гантель на руку
+DEFAULT_BARBELL_STEP = 2.5  # без данных о блинах: стандартный набор (от 1.25 кг с каждой стороны)
+DEFAULT_DUMBBELL_STEP = 1.0
+DEFAULT_OTHER_STEP = 2.5    # тренажёры и блоки
+
+
+def is_heavy_weight(weight: float, kind: Optional[str]) -> bool:
+    """Большой рабочий вес: прогрессировать на нём надо мельче и реже."""
+    limit = HEAVY_DUMBBELL_KG if kind == "dumbbell" else HEAVY_BARBELL_KG
+    return weight >= limit
+
+
+def min_step(kind: Optional[str], wr: Optional[Dict[str, Any]]) -> float:
+    """Минимальная прибавка, которую атлет может физически набрать (по его гантелям/блинам или стандартному набору)."""
+    step = _grid_step(kind, wr or {}) if kind else None
+    if step:
+        return step
+    if kind == "dumbbell":
+        return DEFAULT_DUMBBELL_STEP
+    if kind == "barbell":
+        return DEFAULT_BARBELL_STEP
+    return DEFAULT_OTHER_STEP
+
+
+def limit_progression(
+    ex: Dict[str, Any],
+    new_w: float,
+    old_w: float,
+    wr: Optional[Dict[str, Any]] = None,
+    *,
+    beginner: bool = False,
+    plateau: bool = False,
+    raised_last_time: bool = False,
+) -> float:
+    """
+    Страховка поверх ответа модели — прогрессия мягче там, где перегрузка вероятнее:
+      • новичок или большой вес: не чаще одного повышения за две тренировки (после повышения — вес прежний);
+      • новичок, большой вес или застой: прибавка не больше минимального доступного шага.
+    Снижения веса и неизменный вес не трогает.
+    """
+    if old_w <= 0 or new_w <= old_w:
+        return new_w
+    kind = exercise_kind(ex)
+    heavy = is_heavy_weight(old_w, kind)
+    if (beginner or heavy) and raised_last_time:
+        return old_w
+    if beginner or heavy or plateau:
+        return min(new_w, round(old_w + min_step(kind, wr), 2))
+    return new_w
+
+
+RETURN_WEIGHT_SHARE = 0.95   # вернувшееся после замены упражнение начинаем чуть легче, чем закончили
+
+
+def returning_weight(last_weight: float, ex: Dict[str, Any], wr: Optional[Dict[str, Any]]) -> float:
+    """Рабочий вес упражнения, к которому атлет возвращается после замены: чуть меньше последнего, под его оборудование."""
+    if last_weight <= 0:
+        return last_weight
+    w = round(last_weight * RETURN_WEIGHT_SHARE * 2) / 2
+    snapped = snap_weight(w, exercise_kind(ex), wr)
+    return min(snapped, last_weight) if snapped > 0 else w
+
+
 def fit_progression(
     ex: Dict[str, Any], new_w: float, old_w: float, wr: Optional[Dict[str, Any]]
 ) -> float:
