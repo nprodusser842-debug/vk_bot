@@ -411,10 +411,32 @@ def _plan_document(title: str, day: Dict[str, Any], weights: Dict[int, float]) -
     }
 
 
-def next_workout_document(user_id: int, prog: Dict[str, Any]) -> Dict[str, Any]:
-    """Ближайшая тренировка по циклу (следующий день после последнего отчёта) с текущими рабочими весами."""
+def next_workout_date(user_id: int, today: datetime.date, include_today: Optional[bool] = None) -> datetime.date:
+    """
+    Дата ближайшей тренировки по расписанию. Сегодня считается, если это тренировочный день и отчёта за него ещё нет
+    (include_today можно задать явно); без расписания — следующий день.
+    """
+    days = set((db.get_user_profile(user_id) or {}).get("training_days") or [])
+    if include_today is None:
+        include_today = today.weekday() in days and not db.has_submitted_on(user_id, today.isoformat())
+    if not days:
+        return today if include_today else today + datetime.timedelta(days=1)
+    for offset in range(0 if include_today else 1, 8):
+        candidate = today + datetime.timedelta(days=offset)
+        if candidate.weekday() in days:
+            return candidate
+    return today + datetime.timedelta(days=1)
+
+
+def next_workout_document(user_id: int, prog: Dict[str, Any], today: Optional[datetime.date] = None) -> Dict[str, Any]:
+    """
+    Ближайшая тренировка по циклу (следующий день после последнего отчёта) с текущими рабочими весами.
+    today — сегодняшняя дата: если ближайшая тренировка уже в новой неделе программы, в плане вариант новой недели.
+    """
     day = _day_by_name(prog, expected_day_name(prog, db.get_cycle_log(user_id, prog)))
     current = {ex["id"]: ex["target_weight"] for ex in day["exercises"]}
+    if today is not None:
+        day, current = variants.plan_view(prog, day, current, next_workout_date(user_id, today))
     return _plan_document("Ближайшая тренировка", day, current)
 
 
@@ -489,6 +511,18 @@ _WEEKDAY_WORDS = [r"пн|поне\w*", r"вт|втор\w*", r"ср|сред\w*",
 
 def _weekday_matches(low: str, weekday: int) -> bool:
     return bool(re.search(rf"(?<![а-я])(?:{_WEEKDAY_WORDS[weekday]})(?![а-я])", low))
+
+
+def _is_open_slot_today(user_id: int, now: datetime.datetime, report_date: Optional[datetime.date]) -> bool:
+    """
+    Остаётся ли сегодняшняя тренировка впереди: сегодня тренировочный день, а отчёт сейчас не за него и за него не отправлен.
+    Нужно, чтобы понять дату следующей тренировки (сегодня или позже) при отчёте о прошлой тренировке.
+    """
+    today = now.date()
+    if report_date is None or report_date == today:
+        return False   # отчёт за сегодняшнюю тренировку: следующая будет позже
+    days = set((db.get_user_profile(user_id) or {}).get("training_days") or [])
+    return today.weekday() in days and not db.has_submitted_on(user_id, today.isoformat())
 
 
 def process_workout_report(
@@ -588,6 +622,8 @@ def process_workout_report(
         # Пропуск тренировки: ничего не записываем, цикл дней не сдвигается, веса прежние
         current = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
         upcoming = _day_by_name(prog, expected)
+        upcoming, current = variants.plan_view(
+            prog, upcoming, current, next_workout_date(user_id, now.date(), include_today=_is_open_slot_today(user_id, now, report_date)))
         message = message or "Принято, пропуск без упрёков. Главное — вернуться в режим."
         if doc_out is not None:
             doc_out.append(_plan_document("Ближайшая тренировка", upcoming, current))
@@ -628,11 +664,16 @@ def process_workout_report(
         message = f"{message}\n\n{hints}"
 
     next_day = _day_by_name(prog, expected_day_name(prog, {"day_name": day["day_name"]}))
+    # если следующая тренировка уже в новой неделе программы, в плане сразу её вариант (бицепс/трицепс чередуются)
+    next_day, plan_weights = variants.plan_view(
+        prog, next_day, weights_final,
+        next_workout_date(user_id, now.date(), include_today=_is_open_slot_today(user_id, now, report_date)),
+    )
     # План следующей тренировки — только в Word-файле; в тексте он нужен лишь если файл отправить некому (doc_out нет)
     if doc_out is not None:
         reply = f"{message}\n\n{PLAN_IN_FILE_HINT}"
     else:
-        reply = f"{message}\n\n{_plan_text('План на следующую тренировку', next_day, weights_final)}"
+        reply = f"{message}\n\n{_plan_text('План на следующую тренировку', next_day, plan_weights)}"
 
     saved = db.apply_report(
         user_id=user_id,
@@ -649,5 +690,5 @@ def process_workout_report(
     if not saved:
         return "Отчёт за сегодня уже принят. Для правок начни сообщение со слова «Исправление:»."
     if doc_out is not None:
-        doc_out.append(_plan_document("План на следующую тренировку", next_day, weights_final))
+        doc_out.append(_plan_document("План на следующую тренировку", next_day, plan_weights))
     return reply

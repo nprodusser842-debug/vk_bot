@@ -193,5 +193,61 @@ class Stage2Test(DbTestCase):
         self.assertEqual(new["days"][0]["exercises"][0]["target_weight"], 33.0)
 
 
+class NextWorkoutVariantTest(DbTestCase):
+    """План следующей тренировки показывает вариант той недели, на которую она выпадает."""
+    UID = 96
+    SUNDAY = datetime.datetime(2026, 10, 18, 19, 0)   # последний день 1-й недели программы (она создана в понедельник 12.10)
+    MONDAY = datetime.date(2026, 10, 19)
+
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(self.UID)
+        db.finish_onboarding(self.UID, {"goal": "hypertrophy", "training_days": [0, 6], "days_per_week": 2},
+                             ["bodyweight", "barbell", "ez_bar", "cable_crossover"])
+        days = [{"day_name": "День 1", "exercises": [_ex(BARBELL, 40.0)]},
+                {"day_name": "День 2", "exercises": [_ex(BARBELL, 40.0), _ex("bench_press_barbell", 80.0)]}]
+        variants.attach_alternates(days, ALL_IDS)
+        db.save_program(self.UID, "Тест", "custom", days)
+        with db.get_connection(immediate=True) as conn:
+            conn.execute("UPDATE programs SET created_at = ? WHERE user_id = ?", (f"{START} 09:00:00", self.UID))
+
+    def report(self, now):
+        result = {"status": "ok", "day_name": "День 1", "message": "Принято", "updates": []}
+        with mock.patch.object(llm, "chat_json", return_value=result):
+            return coach.process_workout_report(self.UID, "бицепс 40х10", now)
+
+    def test_report_on_last_day_of_week_plans_next_weeks_variant(self):
+        reply = self.report(self.SUNDAY)
+        self.assertIn("Z-гриф", reply)                    # следующая тренировка — понедельник, уже новая неделя
+        self.assertIn("34 кг", reply)                     # и вес именно Z-грифа, а не прямого
+        self.assertNotIn("прямой гриф", reply)
+        # в БД программа ещё на прежнем варианте и переключится при ближайшем сообщении
+        self.assertEqual(db.get_active_program(self.UID)["days"][1]["exercises"][0]["exercise_id"], BARBELL)
+        # /next_workout после этого отчёта тоже показывает вариант новой недели
+        doc = coach.next_workout_document(self.UID, db.get_active_program(self.UID), self.SUNDAY.date())
+        self.assertIn("Z-гриф", doc["fallback_text"])
+
+    def test_report_within_the_same_week_keeps_current_variant(self):
+        reply = self.report(datetime.datetime(2026, 10, 12, 19, 0))   # понедельник: следующая тренировка в воскресенье той же недели
+        self.assertIn("прямой гриф", reply)
+        self.assertNotIn("Z-гриф", reply)
+
+    def test_next_workout_date_follows_schedule(self):
+        mon, sun = datetime.date(2026, 10, 12), datetime.date(2026, 10, 18)
+        self.assertEqual(coach.next_workout_date(self.UID, mon), mon)                          # сегодня тренировка, отчёта нет
+        self.assertEqual(coach.next_workout_date(self.UID, mon, include_today=False), sun)
+        self.assertEqual(coach.next_workout_date(self.UID, datetime.date(2026, 10, 14)), sun)  # среда: ближайшее — воскресенье
+        self.assertEqual(coach.next_workout_date(self.UID, sun, include_today=False), self.MONDAY)
+
+    def test_plan_view_does_not_touch_program(self):
+        prog = db.get_active_program(self.UID)
+        day = prog["days"][1]
+        view, w = variants.plan_view(prog, day, {e["id"]: e["target_weight"] for e in day["exercises"]}, self.MONDAY)
+        self.assertEqual(view["exercises"][0]["exercise_id"], EZ)
+        self.assertEqual(w[day["exercises"][0]["id"]], 34.0)
+        self.assertEqual(day["exercises"][0]["exercise_id"], BARBELL)
+        self.assertEqual(view["exercises"][1]["exercise_id"], "bench_press_barbell")   # остальное без изменений
+
+
 if __name__ == "__main__":
     unittest.main()

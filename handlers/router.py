@@ -322,7 +322,7 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
         prog = db.get_active_program(user_id)
         if prog:
             # только ближайшая тренировка (в файле); текстом — если файл отправить не удалось
-            _deliver_doc(coach.next_workout_document(user_id, prog), send_file, send)
+            _deliver_doc(coach.next_workout_document(user_id, prog, now.date()), send_file, send)
         else:
             send(coach.NO_PROGRAM_TEXT)
     elif cmd == "/generate":

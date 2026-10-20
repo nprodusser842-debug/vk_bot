@@ -127,6 +127,39 @@ def sync_week(user_id: int, today: datetime.date) -> bool:
     return bool(swaps)
 
 
+def plan_view(
+    prog: Dict[str, Any], day: Dict[str, Any], weights: Dict[int, float], target_date: Optional[datetime.date],
+) -> tuple:
+    """
+    День для плана на дату target_date (дата следующей тренировки): если к этой дате начнётся другая неделя программы,
+    в плане сразу вариант новой недели с его весом, хотя в БД программа переключится позже (sync_week).
+    Возвращает (день, веса {id строки: вес}); сами программа и БД не меняются.
+    """
+    created = _created_date(prog)
+    if created is None or target_date is None:
+        return day, weights
+    if (week_index(created, target_date) - int(prog.get("variant_week") or 0)) % 2 == 0:
+        return day, weights
+    new_weights = dict(weights)
+    exercises = []
+    for ex in day["exercises"]:
+        alt_id = ex.get("alt_exercise_id")
+        if not alt_id or alt_id not in exercises_db.EXERCISES_BY_ID:
+            exercises.append(ex)
+            continue
+        alt_weight = ex.get("alt_target_weight") or 0.0
+        exercises.append({
+            **ex,
+            "exercise_id": alt_id,
+            "exercise_name": exercises_db.EXERCISES_BY_ID[alt_id]["name"],
+            "target_weight": alt_weight,
+            "alt_exercise_id": ex.get("exercise_id"),
+            "alt_target_weight": ex.get("target_weight"),
+        })
+        new_weights[ex["id"]] = alt_weight
+    return {**day, "exercises": exercises}, new_weights
+
+
 def _split_name(ex_id: str) -> tuple:
     """«Сгибание … стоя (Z-гриф)» -> («Сгибание … стоя», «Z-гриф»)."""
     name = exercises_db.EXERCISES_BY_ID[ex_id]["name"]
