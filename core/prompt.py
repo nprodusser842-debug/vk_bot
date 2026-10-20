@@ -8,6 +8,7 @@
 
 from typing import Iterable, Optional
 
+from core import locations
 from core.balance import USER_GROUP_LABELS
 
 GOAL_LABELS = {
@@ -58,11 +59,18 @@ PROGRAM_JSON_SCHEMA = """{
   ]
 }"""
 
+# Смешанная программа: у каждого дня ещё и место
+_DAY_NAME_LINE = '      "day_name": "День 1 (Full Body A)",\n'
+MIXED_DAY_FIELD = '      "location": "gym | home | street — место этого дня из расписания",\n'
+
 # Для генерации/правок: то же самое + обзор «почему программа такая»
 GENERATION_JSON_SCHEMA = PROGRAM_JSON_SCHEMA.replace(
     '  "title": "Название программы",\n',
     '  "title": "Название программы",\n  "overview": "Обзор программы для атлета (см. правило про обзор)",\n',
 )
+
+
+GENERATION_JSON_SCHEMA_MIXED = GENERATION_JSON_SCHEMA.replace(_DAY_NAME_LINE, _DAY_NAME_LINE + MIXED_DAY_FIELD)
 
 
 # ======================================================================
@@ -93,11 +101,30 @@ def _format_schedule(profile: dict) -> str:
         days_per_week = profile.get("days_per_week") or 3
         return f"{days_per_week} дней в неделю, ~{session_minutes} мин каждая"
     per_day = [minutes_by_day.get(d, session_minutes) for d in days]
+    if locations.is_mixed(profile):
+        by_day = locations.locations_by_day(profile)
+        return "; ".join(
+            f"День {i} программы ↔ {WEEKDAY_SHORT_RU[d]}, ~{m} мин, место: {locations.label(by_day[d], emoji=False)} [{by_day[d]}]"
+            for i, (d, m) in enumerate(zip(days, per_day), start=1)
+        )
     if len(set(per_day)) > 1:
         return "; ".join(
             f"День {i} программы ↔ {WEEKDAY_SHORT_RU[d]}, ~{m} мин" for i, (d, m) in enumerate(zip(days, per_day), start=1)
         )
     return f"{', '.join(WEEKDAY_SHORT_RU[d] for d in days)} — ~{session_minutes} мин каждая"
+
+
+def places_block(profile: dict, equipment: Iterable[str], with_place: bool = True) -> str:
+    """Строки профиля про место тренировок и инвентарь; для смешанной программы — инвентарь по каждому месту."""
+    by_loc = profile.get("location_equipment") or {}
+    if locations.is_mixed(profile) and len(by_loc) > 1:
+        lines = ["- Место тренировок: смешанная программа — каждый день проходит в своём месте (см. расписание)"] if with_place else []
+        for loc, tags in by_loc.items():
+            lines.append(f"- Инвентарь, место «{loc}» ({locations.label(loc, emoji=False)}): {', '.join(tags) or 'только собственный вес'}")
+        return "\n".join(lines)
+    lines = [f"- Место тренировок: {profile.get('location_type') or 'gym'}"] if with_place else []
+    lines.append(f"- Доступный инвентарь: {', '.join(equipment) or 'только собственный вес'}")
+    return "\n".join(lines)
 
 
 def format_weights_constraint(profile: dict, equipment: Iterable[str]) -> Optional[str]:
@@ -148,6 +175,20 @@ OVERVIEW_RULE = """11. ОБЗОР ПРОГРАММЫ (поле "overview"). 6–
 
 
 VARIANTS_RULE = """12. ВАРИАНТЫ ОДНОГО ДВИЖЕНИЯ. Сгибание на бицепс со штангой бывает с прямым грифом и с Z-грифом, разгибание на трицепс на блоке — с прямой и с канатной рукоятью. Это РАЗНЫЕ упражнения (разные веса и повторы), у каждого своя прогрессия. В списке упражнений они даны отдельными позициями — всегда бери конкретный вариант вместе с его названием и exercise_id, название с указанием варианта не сокращай. Допустимо чередовать варианты по дням (например, прямой гриф в один день, Z-гриф в другой), но в одном дне не ставь оба варианта одного движения. Стартовый вес и диапазон повторов назначай каждому варианту отдельно: Z-гриф обычно чуть легче и комфортнее для запястий, канат обычно легче прямой рукояти; веса одного варианта на другой не переносятся."""
+
+
+MIXED_RULE = """14. СМЕШАННАЯ ПРОГРАММА (зал / дом / улица). Каждый день программы проходит в своём месте — оно указано в расписании («День i ↔ …, место: …»), у каждого места свой инвентарь:
+- для дня используй ТОЛЬКО упражнения из раздела списка «МЕСТО …» именно этого дня: в других местах нужного инвентаря нет. Одно и то же упражнение можно ставить в разные дни, если оно есть в разделах обоих мест;
+- в каждый день верни поле "location" — код места этого дня ровно как в расписании (gym / home / street); в названии дня (day_name) место не пиши;
+- баланс из правила 10 считается за всю неделю, а не за день: распределяй группы мышц по дням с учётом того, что можно сделать в каждом месте (то, что требует тренажёров, — в день, который проходит в зале; дома и на улице — упражнения из разделов этих мест), и не придумывай упражнений, которых нет в разделе места дня;
+- формат сплита (правило 8) подстраивай под места: не ставь день с упором на группу мышц в место, где для неё почти нет упражнений; если у места мало упражнений, делай день компактнее."""
+
+ADJUSTMENT_MIXED_RULE = """9. МЕСТА ДНЕЙ. Программа смешанная: у каждого дня своё место (поле "location" у дней текущей программы), у мест разный инвентарь. Места и порядок дней НЕ меняются; упражнения дня бери только из раздела списка «МЕСТО …» этого дня и возвращай поле "location" у каждого дня как в текущей программе. Просьба перенести тренировку в другое место или изменить, где проходят дни, — status "declined": места по дням задаются расписанием (/schedule), после смены нужна пересборка программы (/generate да). Если просят упражнение, которого нет в разделе места этого дня, предложи подходящее из этого раздела (status "partial") или объясни, что оно доступно в другом месте."""
+
+REBUILD_MIXED_RULE = MIXED_RULE.replace(
+    "14. СМЕШАННАЯ ПРОГРАММА (зал / дом / улица).",
+    "14. СМЕШАННАЯ ПРОГРАММА (зал / дом / улица). Места дней берутся из РАСПИСАНИЯ выше (оно могло измениться с прошлой версии программы), а не из текущей программы.",
+)
 
 
 def format_muscle_prefs(profile: dict) -> str:
@@ -216,6 +257,7 @@ def build_generation_prompt(profile: dict, equipment: Iterable[str], library_tex
     split_pref = profile.get("split_preference")
     split_line = SPLIT_LABELS.get(split_pref) if split_pref else None
     muscle_prefs_block = format_muscle_prefs(profile)
+    mixed = locations.is_mixed(profile)
 
     if is_beginner:
         weights_rule = (
@@ -264,8 +306,7 @@ def build_generation_prompt(profile: dict, equipment: Iterable[str], library_tex
 - Проблемные суставы: {injuries}
 - Осевая нагрузка на позвоночник: {axial}
 - Другие нагрузки: {profile.get('other_sports') or 'нет'}
-{sports_block(profile)}- Место тренировок: {profile.get('location_type') or 'gym'}
-- Доступный инвентарь: {', '.join(equipment) or 'только собственный вес'}
+{sports_block(profile)}{places_block(profile, equipment)}
 - Расписание тренировок: {schedule_line}
 {muscle_prefs_block}
 ДОСТУПНЫЕ УПРАЖНЕНИЯ (в квадратных скобках — exercise_id):
@@ -287,9 +328,10 @@ def build_generation_prompt(profile: dict, equipment: Iterable[str], library_tex
 {OVERVIEW_RULE}
 {VARIANTS_RULE}
 {SPORTS_RULE if format_sports_load(profile) else ""}
+{MIXED_RULE if mixed else ""}
 
 Верни ответ СТРОГО одним JSON-объектом такого вида, без текста вокруг:
-{GENERATION_JSON_SCHEMA}"""
+{GENERATION_JSON_SCHEMA_MIXED if mixed else GENERATION_JSON_SCHEMA}"""
 
 
 # ======================================================================
@@ -327,7 +369,7 @@ def build_adjustment_prompt(
 - Проблемные суставы: {injuries}
 - Осевая нагрузка на позвоночник: {axial}
 - Расписание тренировок: {_format_schedule(profile)}
-- Доступный инвентарь: {', '.join(equipment) or 'только собственный вес'}
+{places_block(profile, equipment, with_place=False)}
 {format_muscle_prefs(profile)}{sports_block(profile)}{weights_line}
 ТЕКУЩАЯ ПРОГРАММА (JSON, веса — текущие рабочие):
 {program_json}
@@ -352,6 +394,7 @@ def build_adjustment_prompt(
 6. Упражнения-варианты (бицепс: прямой гриф / Z-гриф; трицепс на блоке: прямая / канатная рукоять) — РАЗНЫЕ упражнения со своими весами. Не заменяй один вариант другим без просьбы атлета, название варианта всегда сохраняй; при смене варианта поставь вес по правилу 4, а не вес прежнего варианта; оба варианта в один день не ставь.
 7. ИСКЛЮЧЕНИЯ. Если атлет не может или не хочет делать упражнение совсем (травма, боль, нет оборудования, не нравится), заменой ТОЛЬКО убери его из программы и добавь в "exclude": exercise_id (если есть в списке, иначе null), exercise_name, reason (коротко) и weeks — число недель, если ограничение временное и срок назван, иначе null (бессрочно). Если просьба разовая («замени для разнообразия») — "exclude" оставь пустым. Так же — замена из-за застоя веса («замени жим лёжа, вес не растёт»): подбери близкий вариант на ту же группу мышц, "exclude" оставь пустым, упражнение потом можно вернуть. Просьба вернуть ранее замененное упражнение («верни жим лёжа») — поставь его обратно на место замены, убрав вариант, который его замещал. Не добавляй в программу упражнения из блока «ИСКЛЮЧЁННЫЕ УПРАЖНЕНИЯ».
 8. status: "applied" — сделано как просили; "partial" — сделано частично/с поправкой; "declined" — не сделано (days не нужны); "unclear" — нужен вопрос.
+{ADJUSTMENT_MIXED_RULE if locations.is_mixed(profile) else ""}
 
 Верни ответ СТРОГО одним JSON-объектом такого вида, без текста вокруг:
 {ADJUSTMENT_JSON_SCHEMA}"""
@@ -362,6 +405,11 @@ def build_adjustment_prompt(
 # ======================================================================
 
 REBUILD_JSON_SCHEMA = GENERATION_JSON_SCHEMA.replace(
+    '  "overview":',
+    '  "message": "Для атлета: что изменилось в программе и почему (3–6 предложений)",\n  "overview":',
+)
+
+REBUILD_JSON_SCHEMA_MIXED = GENERATION_JSON_SCHEMA_MIXED.replace(
     '  "overview":',
     '  "message": "Для атлета: что изменилось в программе и почему (3–6 предложений)",\n  "overview":',
 )
@@ -404,6 +452,7 @@ def build_rebuild_prompt(
     split_pref = profile.get("split_preference")
     split_line = SPLIT_LABELS.get(split_pref) if split_pref else None
     goal = profile.get("goal")
+    mixed = locations.is_mixed(profile)
     goal_hint = GOAL_REBUILD_HINTS.get(goal, "")
     if previous_goal and previous_goal != goal:
         goal_hint = (
@@ -447,7 +496,7 @@ def build_rebuild_prompt(
 - Проблемные суставы: {injuries}
 - Осевая нагрузка на позвоночник: {axial}
 - Другие нагрузки: {profile.get('other_sports') or 'нет'}
-{sports_block(profile)}- Доступный инвентарь: {', '.join(equipment) or 'только собственный вес'}
+{sports_block(profile)}{places_block(profile, equipment, with_place=False)}
 - Расписание тренировок: {_format_schedule(profile)}
 {format_muscle_prefs(profile)}- Известные рабочие веса в ключевых движениях (по отчётам и со слов атлета):
 {_format_base_lifts(profile)}
@@ -474,10 +523,10 @@ def build_rebuild_prompt(
 {OVERVIEW_RULE}
 {VARIANTS_RULE}
 {sports_rule}
-14. СООБЩЕНИЕ АТЛЕТУ (поле "message"). 3–6 предложений простым текстом на «ты», без Markdown: что изменилось в программе и почему (какие упражнения заменены и на что, как разделены подходы между вариантами, как учтены прогресс, цель, спорт). Не перечисляй всю программу.
+{REBUILD_MIXED_RULE + chr(10) if mixed else ""}{15 if mixed else 14}. СООБЩЕНИЕ АТЛЕТУ (поле "message"). 3–6 предложений простым текстом на «ты», без Markdown: что изменилось в программе и почему (какие упражнения заменены и на что, как разделены подходы между вариантами, как учтены прогресс, цель, спорт). Не перечисляй всю программу.
 
 Верни ответ СТРОГО одним JSON-объектом такого вида, без текста вокруг:
-{REBUILD_JSON_SCHEMA}"""
+{REBUILD_JSON_SCHEMA_MIXED if mixed else REBUILD_JSON_SCHEMA}"""
 
 
 # ======================================================================
@@ -506,6 +555,11 @@ PROFILE_CHANGE_SCHEMA = """{
 
 def build_profile_change_prompt(profile: dict, text: str) -> str:
     sports = format_sports_load(profile) or "  нет"
+    places_hint = (
+        "что места по дням меняются командой /schedule (пусть пришлёт её и опишет дни и места, например «Пн зал, Ср улица, Пт дом»)."
+        if locations.is_mixed(profile) else
+        "что другие места тренировок (в том числе несколько сразу: зал + улица) задаются заново командой /reset."
+    )
     return f"""Ты — помощник тренера. Атлет пишет свободным текстом, что в его жизни или целях изменилось. Выдели из текста изменения условий и верни их JSON.
 
 ТЕКУЩИЕ ДАННЫЕ АТЛЕТА:
@@ -529,6 +583,7 @@ def build_profile_change_prompt(profile: dict, text: str) -> str:
 5. Силовые показатели («жим лёжа теперь 100», «присед 140 на 5») → base_lifts в кг (число на рабочий подход).
 6. Если текст — не про смену условий (отчёт о тренировке, вопрос, просьба заменить/добавить/убрать упражнение, приветствие) — status "not_change", changes пустой.
 7. Если изменения есть — status "change". Если что-то нужно уточнить — "unclear".
+8. Смену места тренировок (зал / дом / улица) и распределение дней по местам этот разбор не выполняет: если атлет пишет, что хочет тренироваться в другом месте или иначе раскидать дни по местам, верни status "unclear", в message — {places_hint}
 
 Верни СТРОГО один JSON-объект такого вида, без текста вокруг:
 {PROFILE_CHANGE_SCHEMA}"""

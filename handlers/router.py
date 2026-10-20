@@ -347,7 +347,7 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
             send("Сначала нужна анкета. Напиши /reset и ответь на вопросы.")
         else:
             db.update_fsm_state(user_id, "EDIT_SCHEDULE", {})
-            send(onboarding.SCHEDULE_PROMPT, onboarding.get_step_keyboard("EDIT_SCHEDULE", {}))
+            send(onboarding.schedule_prompt_for_user(user_id), onboarding.get_step_keyboard("EDIT_SCHEDULE", {}))
     elif cmd in ("/reminders_off", "/reminders_on"):
         if db.get_user_profile(user_id) is None:
             send("Сначала нужна анкета. Напиши /reset и ответь на вопросы.")

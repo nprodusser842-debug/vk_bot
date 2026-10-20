@@ -10,6 +10,7 @@ from typing import Dict, Optional, Tuple
 
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 
+from core import locations
 from db import database as db
 
 # Результат диспетчера: (текст ответа, JSON клавиатуры VK или None).
@@ -165,7 +166,12 @@ def get_step_keyboard(state: str, draft: dict) -> Optional[str]:
             [("Тренажерный зал 🏋️", VkKeyboardColor.PRIMARY)],
             [("Дома 🏠", VkKeyboardColor.SECONDARY)],
             [("Уличная площадка / Турники 🌳", VkKeyboardColor.SECONDARY)],
+            [("Зал + улица", VkKeyboardColor.PRIMARY), ("Зал + дом", VkKeyboardColor.PRIMARY)],
+            [("Улица + дом", VkKeyboardColor.PRIMARY), ("Зал + улица + дом", VkKeyboardColor.PRIMARY)],
         ])
+
+    if state in ("STEP_DAY_LOCATIONS", "EDIT_DAY_LOCATIONS"):
+        return build_keyboard([[(AUTO_LOCATIONS_LABEL, VkKeyboardColor.POSITIVE)]])
 
     if state in ("STEP_SCHEDULE", "EDIT_SCHEDULE"):
         return build_keyboard([
@@ -229,6 +235,53 @@ SCHEDULE_PROMPT = (
     "По этим дням буду присылать напоминания."
 )
 
+AUTO_LOCATIONS_LABEL = "Распредели сам ✅"
+
+LOCATION_PROMPT = (
+    "Где ты тренируешься? Выбери одно место или совмести несколько — например, «Зал + улица»: "
+    "тогда дальше уточню, в какие дни где ты бываешь и сколько дней проводишь в каждом месте."
+)
+
+SCHEDULE_MIXED_HINT = (
+    "\n\n📍 Ты выбрал несколько мест ({places}). Следом спрошу, где ты тренируешься в каждый из этих дней. "
+    "Если уже знаешь — можно сразу указать место у дня: «Пн зал 60, Ср улица 45, Пт дом 60», "
+    "или количество: «2 дня зал, 1 день улица, по 60 минут»."
+)
+
+
+def schedule_prompt(place_list: Optional[list] = None) -> str:
+    """Вопрос про расписание; для нескольких мест добавляется подсказка про место по дням."""
+    if place_list and len(place_list) > 1:
+        names = ", ".join(locations.LOCATION_LABELS[loc].lower() for loc in place_list)
+        return SCHEDULE_PROMPT + SCHEDULE_MIXED_HINT.format(places=names)
+    return SCHEDULE_PROMPT
+
+
+def schedule_prompt_for_user(user_id: int) -> str:
+    """Для /schedule: те же подсказки, если у атлета несколько мест тренировок."""
+    return schedule_prompt(locations.ordered(db.get_location_equipment(user_id)))
+
+
+def _days_word(n: int) -> str:
+    return f"{n} {'день' if n % 10 == 1 and n % 100 != 11 else 'дня' if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else 'дней'}"
+
+
+def day_locations_prompt(days: list, place_list: list) -> str:
+    """Вопрос «где ты тренируешься в каждый из этих дней» с примерами из его же дней и мест."""
+    names = [locations.LOCATION_LABELS[loc].lower() for loc in place_list]
+    ds = [WEEKDAY_SHORT_RU[d] for d in days]
+    per_day = ", ".join(f"{d} {names[i % len(names)]}" for i, d in enumerate(ds[:3]))
+    shares = [len(days) // len(names) + (1 if i < len(days) % len(names) else 0) for i in range(len(names))]
+    per_count = ", ".join(f"{_days_word(c)} {n}" for c, n in zip(shares, names) if c)
+    return (
+        f"📍 Где ты тренируешься в каждый из этих дней ({', '.join(ds)})? Места: {', '.join(names)}.\n"
+        f"• По дням: «{per_day}»\n"
+        f"• По количеству: «{per_count}» — разнесу по неделе сам\n"
+        f"• С пожеланиями: «{names[0]} в будни, {names[-1]} в выходные» или «{names[-1]} по сб»\n"
+        "Не хочешь выбирать — жми «Распредели сам ✅»: поделю дни поровну."
+    )
+
+
 PROGRAM_CHOICE_PROMPT = (
     "Финальный шаг: как мы поступим с программой тренировок?\n\n"
     "1️⃣ «У меня есть своя программа 📋» — ты пришлешь свои упражнения, подходы и веса, "
@@ -252,7 +305,7 @@ REPROMPTS = {
     "STEP_INJURIES": "Нажми на кнопку сустава, «Все суставы здоровы ✅» или «Готово (продолжить) ➡️».",
     "STEP_OTHER_SPORTS": "Напиши текстом, какие ещё нагрузки у тебя есть, или «Нет».",
     "STEP_SUPPLEMENTS": "Напиши текстом, что принимаешь, или «Нет».",
-    "STEP_LOCATION": "Выбери место тренировок кнопкой ниже 👇",
+    "STEP_LOCATION": "Не понял, где ты тренируешься. Выбери кнопкой ниже 👇 или напиши, например: «зал + улица».",
     "STEP_EQUIPMENT": (
         "Не нашёл в сообщении номеров из списка. Пришли номера через пробел или запятую "
         "(можно диапазоном: 1-5), «Все», «Все, кроме 7, 9» или «Нет», если инвентаря нет."
@@ -261,6 +314,8 @@ REPROMPTS = {
         "Не разобрал расписание. Напиши дни недели и, если время разное, минуты у каждого "
         "(например: «Пн 60, Ср 45, Пт 90») или просто «3 дня в неделю, 60 минут»."
     ),
+    "STEP_DAY_LOCATIONS": "",   # текст строится по дням из черновика (см. _reprompt)
+    "EDIT_DAY_LOCATIONS": "",
     "EDIT_SCHEDULE": (
         "Не разобрал расписание. Напиши дни недели и минуты, например «Пн 60, Ср 45, Пт 90», "
         "или «отмена», чтобы оставить как было."
@@ -283,6 +338,15 @@ REPROMPTS = {
 
 
 def _reprompt(state: str, draft: dict) -> Response:
+    if state in ("STEP_DAY_LOCATIONS", "EDIT_DAY_LOCATIONS"):
+        days = [int(d) for d in (draft.get("training_days") if state == "STEP_DAY_LOCATIONS" else draft.get("edit_days")) or []]
+        places = draft_places(draft) if state == "STEP_DAY_LOCATIONS" else None
+        if places is None:
+            places = locations.ordered(draft.get("locations") or []) or list(locations.LOCATIONS)
+        return (
+            f"Не получилось разобрать места. Дней в расписании {len(days)}: названные тобой места и дни должны "
+            f"совпадать с ними.\n\n{day_locations_prompt(days, places)}"
+        ), get_step_keyboard(state, draft)
     msg = REPROMPTS.get(state, "Не совсем понял ответ. Пожалуйста, воспользуйся кнопками.")
     return msg, get_step_keyboard(state, draft)
 
@@ -305,6 +369,67 @@ def _after_schedule(user_id: int, draft: dict, ack: str) -> Response:
     _save(user_id, "STEP_PROGRAM_CHOICE", draft)
     msg = f"{ack}\n\n{PROGRAM_CHOICE_PROMPT}"
     return msg, get_step_keyboard("STEP_PROGRAM_CHOICE", draft)
+
+
+def draft_places(draft: dict) -> list:
+    """Места из черновика анкеты (анкета, начатая до смешанных программ, знает только location_type)."""
+    places = locations.ordered(draft.get("locations") or [])
+    if places:
+        return places
+    single = draft.get("location_type")
+    return [single] if single in locations.LOCATIONS else ["gym"]
+
+
+def _set_day_locations(draft: dict, by_day: Dict[int, str]) -> None:
+    """Записывает места по дням в черновик; location_type = место или 'mixed'."""
+    draft["locations_by_day"] = {str(d): loc for d, loc in sorted(by_day.items())}
+    draft["location_type"] = locations.location_type_for(by_day, default=(draft_places(draft) or ["gym"])[0])
+
+
+def equipment_prompt(places: list, index: int) -> str:
+    """Список оборудования для места №index (для одного места — как раньше, для нескольких — с названием места)."""
+    catalog_lines = [f"{k}. {v[0]}" for k, v in EQUIPMENT_CATALOG.items()]
+    where = ""
+    if len(places) > 1:
+        where = (f"📍 {locations.label(places[index])} (место {index + 1} из {len(places)}). "
+                 f"Что из этого есть {locations.place(places[index])}?\n")
+    return (
+        where +
+        "⚠️ Важнейший пункт: залы и домашние условия бывают совершенно разными!\n"
+        "Не надейся на 'стандарт'. Отметь, какое оборудование ТОЧНО есть у тебя в доступе.\n\n"
+        "Отправь номера позиций через пробел или запятую (например: 1, 2, 3, 5, 8, 9, 11 "
+        "или диапазоном: 1-5):\n\n"
+        + "\n".join(catalog_lines) +
+        "\n\nЕсли есть ВСЁ из списка — напиши «Все», если почти всё — «Все, кроме 7, 9». "
+        "Если инвентаря нет (только свой вес) — «Нет»."
+    )
+
+
+def _after_equipment_and_schedule(user_id: int, draft: dict, ack: str) -> Response:
+    """После расписания и мест по дням: диапазон гантелей/блинов (если есть что мерить) или следующий шаг анкеты."""
+    equip = set(draft.get("equipment") or [])
+    if equip & {"barbell", "dumbbells"}:
+        _save(user_id, "STEP_WEIGHTS_RANGE", draft)
+        parts = []
+        if "dumbbells" in equip:
+            parts.append("гантели — диапазон и шаг (например: «Гантели 4-32 кг, шаг 2»)")
+        if "barbell" in equip:
+            parts.append("блины для штанги — минимальный вес одного блина (например: «Блины от 1.25 кг»)")
+        several = ""
+        if len(draft_places(draft)) > 1:
+            several = (
+                "\nУ тебя несколько мест, а диапазон один на все: если в разных местах наборы разные, "
+                "напиши тот, что есть везде (обычно — самый скромный, например домашний)."
+            )
+        msg = (
+            f"{ack}\n\n"
+            f"⚖️ Последний технический момент: укажи {' и '.join(parts)}.\n"
+            "Это поможет не предлагать веса, которых у тебя физически нет, и которые нельзя собрать "
+            "с таким шагом. Если всё стандартное или не знаешь — жми «Стандартный набор ✅»."
+            f"{several}"
+        )
+        return msg, get_step_keyboard("STEP_WEIGHTS_RANGE", draft)
+    return _after_schedule(user_id, draft, ack)
 
 
 # ======================================================================
@@ -493,6 +618,278 @@ def parse_schedule(text: str) -> Optional[dict]:
         return {"days": days, "minutes_by_day": {d: minutes for d in days}}
 
     return None
+
+
+# ======================================================================
+# Места тренировок: зал / дом / улица, в том числе несколько сразу
+# ======================================================================
+
+LOCATION_PATTERNS = [
+    ("gym", r"\bзал\w*|тренажер\w*"),
+    ("home", r"\bдом\w*|квартир\w*"),
+    ("street", r"улиц\w*|уличн\w*|турник\w*|площадк\w*|воркаут\w*|\bдвор\w*"),
+]
+ALL_PLACES_RE = re.compile(r"\bвсе\s+три\b|\bвсе\s+места\b|\bвезде\b")
+AUTO_LOCATIONS_RE = re.compile(
+    r"распредели|сам\b|на\s+твой\s+выбор|на\s+твое\s+усмотрение|как\s+удобно|как\s+лучше|поровну|авто|не\s+важно|без\s+разницы"
+)
+REST_LOCATION_RE = re.compile(r"остальн\w*|прочие|остаток")
+
+_LOC_RE = re.compile("|".join(f"(?P<{loc}>{pat})" for loc, pat in LOCATION_PATTERNS))
+_DAYSET_RE = re.compile(
+    r"\b(?P<r1>пн|вт|ср|чт|пт|сб|вс)\s*[-–—]\s*(?P<r2>пн|вт|ср|чт|пт|сб|вс)\b"
+    r"|(?P<wd>будн\w*)|(?P<we>выходн\w*)"
+    r"|\b(?P<ab>пн|вт|ср|чт|пт|сб|вс)\b"
+    r"|\b(?P<full>понедельник\w*|вторник\w*|сред[ауы]\b|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)"
+)
+_NUM = rf"(\d|{'|'.join(FREQUENCY_WORDS)})"
+_UNIT = r"(?:дн\w*|ден\w*|раз\w*|трен\w*)"
+_LOCW = r"(зал\w*|тренажер\w*|дом\w*|улиц\w*|уличн\w*|площадк\w*|турник\w*|квартир\w*)"
+_COUNT_BEFORE = re.compile(rf"{_NUM}\s*{_UNIT}\s*(?:(?:в|на|во)\s+)?{_LOCW}")           # «2 дня зал», «3 раза в зале»
+_COUNT_AFTER = re.compile(rf"{_LOCW}\s*[-–—:=]?\s*(?:(?:по|ровно|примерно)\s+)?{_NUM}\s*{_UNIT}")  # «зал 2 раза», «улица — 1 день»
+_COUNT_BARE = re.compile(rf"{_LOCW}\s*[-–—:=]?\s*(?:(?:по|ровно)\s+)?{_NUM}\b(?!\d)(?![.,]\d)(?!\s*(?:мин|ч\b|час))")  # «зал 2, улица 1»
+
+
+def parse_locations(text: str) -> list:
+    """Места тренировок из ответа: «Зал + улица», «зал и дом», «все три»... Порядок канонический: зал, дом, улица."""
+    low = _norm(text)
+    found = {loc for loc, pat in LOCATION_PATTERNS if re.search(pat, low)}
+    if ALL_PLACES_RE.search(low):
+        found = set(locations.LOCATIONS)
+    return locations.ordered(found)
+
+
+def _loc_of_word(word: str) -> Optional[str]:
+    return next((loc for loc, pat in LOCATION_PATTERNS if re.search(pat, word)), None)
+
+
+def _count_value(word: str) -> Optional[int]:
+    return int(word) if word.isdigit() else FREQUENCY_WORDS.get(word)
+
+
+class _Tok:
+    """Слово из ответа про места: группа дней недели («пн», «будни», «пн-пт») или место."""
+    __slots__ = ("pos", "kind", "value", "single")
+
+    def __init__(self, pos: int, kind: str, value, single: bool = False):
+        self.pos, self.kind, self.value, self.single = pos, kind, value, single
+
+
+def _tokens(low: str) -> list:
+    toks = []
+    for m in _DAYSET_RE.finditer(low):
+        single = False
+        if m.group("r1"):
+            a, b = WEEKDAY_ABBR[m.group("r1")], WEEKDAY_ABBR[m.group("r2")]
+            days = set(range(a, b + 1)) if b >= a else set(range(a, 7)) | set(range(0, b + 1))
+        elif m.group("wd"):
+            days = {0, 1, 2, 3, 4}
+        elif m.group("we"):
+            days = {5, 6}
+        else:
+            word = m.group("ab") or m.group("full")
+            days, single = {WEEKDAY_ABBR[word] if word in WEEKDAY_ABBR else WEEKDAY_PREFIX[word[:4]]}, True
+        toks.append(_Tok(m.start(), "days", days, single))
+    for m in _LOC_RE.finditer(low):
+        toks.append(_Tok(m.start(), "loc", m.lastgroup))
+    return sorted(toks, key=lambda t: t.pos)
+
+
+def _location_wishes(toks: list) -> Dict[str, set]:
+    """«Зал в будни, улица по сб»: к месту относятся дни, названные после него и до следующего места."""
+    wishes: Dict[str, set] = {}
+    current = None
+    for t in toks:
+        if t.kind == "loc":
+            current = t.value
+        elif current:
+            wishes.setdefault(current, set()).update(t.value)
+    return wishes
+
+
+def parse_location_counts(low: str, bare: bool = False) -> Tuple[Dict[str, int], str]:
+    """
+    Сколько дней в каком месте: «2 дня зал, 1 день улица», «зал 3 раза, дом 2». Возвращает ({место: число}, текст без этих фраз).
+    bare=True разрешает числа без слов «дня/раза» («зал 2, улица 1») — только там, где нет путаницы с минутами.
+    """
+    counts: Dict[str, int] = {}
+    spans: list = []
+    regexes = [(_COUNT_BEFORE, 1, 2), (_COUNT_AFTER, 2, 1)] + ([(_COUNT_BARE, 2, 1)] if bare else [])
+    for rx, num_group, loc_group in regexes:
+        for m in rx.finditer(low):
+            if any(m.start() < end and start < m.end() for start, end in spans):
+                continue
+            loc, n = _loc_of_word(m.group(loc_group)), _count_value(m.group(num_group))
+            if loc and n and 1 <= n <= 7:
+                counts[loc] = counts.get(loc, 0) + n
+                spans.append(m.span())
+    cleaned = low
+    for start, end in sorted(spans, reverse=True):
+        cleaned = cleaned[:start] + " " + cleaned[end:]
+    return counts, cleaned
+
+
+def _even_counts(n_days: int, place_list: list) -> Dict[str, int]:
+    """Поровну; лишние дни достаются первым местам (зал, дом, улица)."""
+    k = len(place_list)
+    return {loc: n_days // k + (1 if i < n_days % k else 0) for i, loc in enumerate(place_list)}
+
+
+def _spread(items, k: int) -> list:
+    """k элементов, равномерно разбросанных по отсортированному списку (для «зал 3 раза в будни» -> Пн, Ср, Пт)."""
+    items = sorted(items)
+    if k <= 0:
+        return []
+    if k >= len(items):
+        return items
+    if k == 1:
+        return [items[len(items) // 2]]
+    return [items[round(i * (len(items) - 1) / (k - 1))] for i in range(k)]
+
+
+def _assign_by_counts(days: list, counts: Dict[str, int], wishes: Optional[Dict[str, set]] = None) -> Optional[Dict[int, str]]:
+    """
+    Раздаёт места по дням: сначала дни, которые атлет пожелал для места, потом остальные — по очереди и так, чтобы
+    соседние тренировки по возможности проходили в разных местах. None — если сумма дней не сходится.
+    """
+    days = sorted(days)
+    if sum(counts.values()) != len(days):
+        return None
+    wishes = wishes or {}
+    assigned: Dict[int, str] = {}
+    remaining = {loc: counts.get(loc, 0) for loc in locations.LOCATIONS}
+    for loc in locations.LOCATIONS:
+        cand = [d for d in days if d in wishes.get(loc, ()) and d not in assigned]
+        take = min(remaining[loc], len(cand))
+        for d in _spread(cand, take):
+            assigned[d] = loc
+        remaining[loc] -= take
+    prev = None
+    for d in days:
+        if d not in assigned:
+            options = [loc for loc in locations.LOCATIONS if remaining[loc] > 0]
+            if not options:
+                return None
+            top = [loc for loc in options if remaining[loc] == max(remaining[o] for o in options)]
+            assigned[d] = next((loc for loc in top if loc != prev), top[0])
+            remaining[assigned[d]] -= 1
+        prev = assigned[d]
+    return dict(sorted(assigned.items()))
+
+
+def _days_for_counts(counts: Dict[str, int], wishes: Dict[str, set]) -> list:
+    """Дни недели под «зал 3 раза, улица 2»: сначала пожелания, остальное — обычная раскладка по неделе."""
+    total = sum(counts.values())
+    chosen: set = set()
+    for loc in locations.LOCATIONS:
+        wished = sorted(wishes.get(loc, set()) - chosen)
+        chosen |= set(_spread(wished, min(counts.get(loc, 0), len(wished))))
+    for d in AUTO_SCHEDULE_DAYS[total]:
+        if len(chosen) < total:
+            chosen.add(d)
+    for d in range(7):
+        if len(chosen) < total:
+            chosen.add(d)
+    return sorted(chosen)
+
+
+def parse_day_locations(text: str, days: list, place_list: list, auto_ok: bool = True) -> Optional[Dict[int, str]]:
+    """
+    Где проходит каждая тренировка. days — дни расписания, place_list — места, которые выбрал атлет. Понимает:
+      • по дням: «Пн зал, Ср улица, Пт дом», «зал: пн, ср; улица: пт», «Пн, Ср — зал, остальные дом»;
+      • по количеству: «2 дня зал, 1 день улица», «зал 3, дом 2» — дни раскладываются по неделе;
+      • пожелания: «зал в будни, улица в выходные», «зал 2 раза, улица 1 раз по сб»;
+      • одно место на все дни («везде зал») и «распредели сам» (поровну).
+    Возвращает {день недели: место} для каждого дня расписания или None, если не удалось (тогда спросим ещё раз).
+    """
+    low = _norm(text)
+    days, place_list = sorted(days), locations.ordered(place_list)
+    if not days or not place_list:
+        return None
+    if auto_ok and AUTO_LOCATIONS_RE.search(low):
+        return _assign_by_counts(days, _even_counts(len(days), place_list))
+
+    toks = _tokens(low)
+    has_days = any(t.kind == "days" for t in toks)
+    counts, _ = parse_location_counts(low, bare=not has_days)
+    if counts:
+        if set(counts) - set(place_list):
+            return None
+        return _assign_by_counts(days, counts, _location_wishes(toks))
+
+    if not has_days:
+        mentioned = locations.ordered(t.value for t in toks if t.kind == "loc")
+        if not mentioned or set(mentioned) - set(place_list):
+            return None
+        if len(mentioned) == 1:
+            return {d: mentioned[0] for d in days}
+        return _assign_by_counts(days, _even_counts(len(days), mentioned))
+
+    mapping: Dict[int, str] = {}
+    if toks[0].kind == "loc":            # «зал: пн, ср; улица: пт»
+        current = None
+        for t in toks:
+            if t.kind == "loc":
+                current = t.value
+            elif current:
+                for d in t.value:
+                    mapping.setdefault(d, current)
+    else:                                # «Пн зал, Ср улица», «Пн, Ср — зал»: место закрывает накопленные дни
+        pending: set = set()
+        for t in toks:
+            if t.kind == "days":
+                pending |= t.value
+            else:
+                for d in pending:
+                    mapping.setdefault(d, t.value)
+                pending = set()
+    if any(t.single and not t.value <= set(days) for t in toks if t.kind == "days"):
+        return None                      # назван день, которого нет в расписании
+    rest = REST_LOCATION_RE.search(low)
+    rest_loc = next((t.value for t in toks if t.kind == "loc" and rest and t.pos > rest.start()), None)
+    result: Dict[int, str] = {}
+    for d in days:
+        loc = mapping.get(d) or rest_loc
+        if loc is None:
+            return None
+        result[d] = loc
+    return result if not set(result.values()) - set(place_list) else None
+
+
+def parse_mixed_schedule(text: str, place_list: list) -> Optional[dict]:
+    """
+    Расписание для нескольких мест одним сообщением. Как parse_schedule, плюс "locations_by_day": {день: место},
+    если атлет сразу назвал места («Пн зал 60, Ср улица 45» или «2 дня зал, 1 день улица по 60 минут»);
+    иначе "locations_by_day" = None и места спрашиваются отдельным шагом. None — расписание не распознано.
+    """
+    low = _norm(text)
+    counts, cleaned = parse_location_counts(low, bare=False)
+    if counts:
+        total = sum(counts.values())
+        if not 1 <= total <= 7 or set(counts) - set(place_list):
+            return None
+        wishes = _location_wishes(_tokens(low))
+        days = _days_for_counts(counts, wishes)
+        by_day = _assign_by_counts(days, counts, wishes)
+        cleaned = _LOC_RE.sub(" ", _DAYSET_RE.sub(" ", cleaned))
+        minutes = parse_duration(cleaned) or DEFAULT_SESSION_MINUTES
+        return {"days": days, "minutes_by_day": {d: minutes for d in days}, "locations_by_day": by_day}
+    schedule = parse_schedule(text)
+    if schedule is None:
+        return None
+    schedule["locations_by_day"] = parse_day_locations(text, schedule["days"], place_list, auto_ok=False)
+    return schedule
+
+
+def format_day_locations(by_day: Dict[int, str]) -> str:
+    """«Пн — 🏋️ Зал, Ср — 🌳 Улица»."""
+    return ", ".join(f"{WEEKDAY_SHORT_RU[d]} — {locations.label(loc)}" for d, loc in sorted(by_day.items()))
+
+
+def format_location_split(by_day: Dict[int, str]) -> str:
+    """«🏋️ Зал — 2 дня, 🌳 Улица — 1 день»."""
+    counts = {loc: list(by_day.values()).count(loc) for loc in locations.LOCATIONS}
+    return ", ".join(f"{locations.label(loc)} — {_days_word(n)}" for loc, n in counts.items() if n)
 
 
 def _num(m: "re.Match", i: int) -> float:
@@ -789,7 +1186,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
         draft["other_sports"] = clean_text[:MAX_FREE_TEXT]
         _save(user_id, "STEP_LOCATION", draft)
         return (
-            "Принято, учту это при расчёте объёма!\n\nГде ты планируешь тренироваться чаще всего?",
+            f"Принято, учту это при расчёте объёма!\n\n{LOCATION_PROMPT}",
             get_step_keyboard("STEP_LOCATION", draft),
         )
 
@@ -797,51 +1194,60 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
     if state == "STEP_SUPPLEMENTS":
         draft["supplements"] = clean_text[:MAX_FREE_TEXT]
         _save(user_id, "STEP_LOCATION", draft)
-        return "Где ты планируешь тренироваться чаще всего?", get_step_keyboard("STEP_LOCATION", draft)
+        return LOCATION_PROMPT, get_step_keyboard("STEP_LOCATION", draft)
 
-    # ---------------- 7. ФОРМАТ ЛОКАЦИИ ----------------
+    # ---------------- 7. МЕСТО ТРЕНИРОВОК (одно или несколько) ----------------
     if state == "STEP_LOCATION":
-        if "зал" in low or "тренажер" in low:
-            loc = "gym"
-        elif "дом" in low:
-            loc = "home"
-        elif "улиц" in low or "турник" in low or "площадк" in low:
-            loc = "street"
-        else:
+        places = parse_locations(clean_text)
+        if not places:
             return _reprompt(state, draft)
 
-        draft["location_type"] = loc
+        draft["locations"] = places
+        draft["location_type"] = places[0] if len(places) == 1 else locations.MIXED
+        draft["location_equipment"] = {}
+        draft["equipment_index"] = 0
         draft["equipment"] = ["bodyweight"]
         _save(user_id, "STEP_EQUIPMENT", draft)
 
-        catalog_lines = [f"{k}. {v[0]}" for k, v in EQUIPMENT_CATALOG.items()]
-        msg = (
-            "⚠️ Важнейший пункт: залы и домашние условия бывают совершенно разными!\n"
-            "Не надейся на 'стандарт'. Отметь, какое оборудование ТОЧНО есть у тебя в доступе.\n\n"
-            "Отправь номера позиций через пробел или запятую (например: 1, 2, 3, 5, 8, 9, 11 "
-            "или диапазоном: 1-5):\n\n"
-            + "\n".join(catalog_lines) +
-            "\n\nЕсли есть ВСЁ из списка — напиши «Все», если почти всё — «Все, кроме 7, 9». "
-            "Если инвентаря нет — «Нет»."
-        )
-        return msg, None
+        head = ""
+        if len(places) > 1:
+            names = ", ".join(locations.LOCATION_LABELS[loc].lower() for loc in places)
+            head = (f"Понял, тренируешься в нескольких местах: {names}. "
+                    "Инвентарь у них разный, поэтому спрошу про каждое место отдельно.\n\n")
+        return head + equipment_prompt(places, 0), None
 
-    # ---------------- 8. ЧЕК-ЛИСТ ОБОРУДОВАНИЯ ----------------
+    # ---------------- 8. ЧЕК-ЛИСТ ОБОРУДОВАНИЯ (для каждого места) ----------------
     if state == "STEP_EQUIPMENT":
         tags = parse_equipment(clean_text)
         if tags is None:
             return _reprompt(state, draft)
 
+        places = draft_places(draft)
+        index = min(int(draft.get("equipment_index") or 0), len(places) - 1)
+        loc_equipment = dict(draft.get("location_equipment") or {})
         # Собственный вес доступен всегда; порядок детерминирован
-        draft["equipment"] = ["bodyweight"] + sorted(tags)
+        loc_equipment[places[index]] = ["bodyweight"] + sorted(tags)
+        draft["location_equipment"] = loc_equipment
+
+        if index + 1 < len(places):
+            draft["equipment_index"] = index + 1
+            _save(user_id, "STEP_EQUIPMENT", draft)
+            saved_line = f"✅ {locations.label(places[index])}: сохранил (позиций из списка: {len(tags)})."
+            return f"{saved_line}\n\n{equipment_prompt(places, index + 1)}", None
+
+        # Общий инвентарь атлета — объединение по местам (по нему считаются диапазоны весов и т. п.)
+        draft["equipment"] = ["bodyweight"] + sorted({t for tags_ in loc_equipment.values() for t in tags_} - {"bodyweight"})
         _save(user_id, "STEP_SCHEDULE", draft)
+        if len(places) == 1:
+            saved_line = f"✅ Инвентарь сохранен (позиций из списка: {len(tags)})."
+        else:
+            saved_line = f"✅ {locations.label(places[index])}: сохранил (позиций из списка: {len(tags)}). Инвентарь по всем местам записан."
+        return f"{saved_line}\n\n{schedule_prompt(places)}", get_step_keyboard("STEP_SCHEDULE", draft)
 
-        msg = f"✅ Инвентарь сохранен (позиций из списка: {len(tags)}).\n\n{SCHEDULE_PROMPT}"
-        return msg, get_step_keyboard("STEP_SCHEDULE", draft)
-
-    # ---------------- 8.1. РАСПИСАНИЕ: ДНИ НЕДЕЛИ + ДЛИТЕЛЬНОСТЬ ----------------
+    # ---------------- 8.1. РАСПИСАНИЕ: ДНИ НЕДЕЛИ + ДЛИТЕЛЬНОСТЬ (+ МЕСТО ПО ДНЯМ) ----------------
     if state == "STEP_SCHEDULE":
-        schedule = parse_schedule(clean_text)
+        places = draft_places(draft)
+        schedule = parse_mixed_schedule(clean_text, places) if len(places) > 1 else parse_schedule(clean_text)
         if schedule is None:
             return _reprompt(state, draft)
 
@@ -856,23 +1262,28 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
             "🔔 Напомню вечером накануне и утром в день тренировки (отключить — /reminders_off)."
         )
 
-        equip = set(draft.get("equipment") or [])
-        if equip & {"barbell", "dumbbells"}:
-            _save(user_id, "STEP_WEIGHTS_RANGE", draft)
-            parts = []
-            if "dumbbells" in equip:
-                parts.append("гантели — диапазон и шаг (например: «Гантели 4-32 кг, шаг 2»)")
-            if "barbell" in equip:
-                parts.append("блины для штанги — минимальный вес одного блина (например: «Блины от 1.25 кг»)")
-            msg = (
-                f"{ack}\n\n"
-                f"⚖️ Последний технический момент: укажи {' и '.join(parts)}.\n"
-                "Это поможет не предлагать веса, которых у тебя физически нет, и которые нельзя собрать "
-                "с таким шагом. Если всё стандартное или не знаешь — жми «Стандартный набор ✅»."
-            )
-            return msg, get_step_keyboard("STEP_WEIGHTS_RANGE", draft)
+        if len(places) == 1:
+            _set_day_locations(draft, {d: places[0] for d in schedule["days"]})
+            return _after_equipment_and_schedule(user_id, draft, ack)
 
-        return _after_schedule(user_id, draft, ack)
+        by_day = schedule.get("locations_by_day")
+        if by_day:
+            _set_day_locations(draft, by_day)
+            return _after_equipment_and_schedule(user_id, draft, f"{ack}\n📍 {format_day_locations(by_day)}.")
+
+        _save(user_id, "STEP_DAY_LOCATIONS", draft)
+        return f"{ack}\n\n{day_locations_prompt(schedule['days'], places)}", get_step_keyboard("STEP_DAY_LOCATIONS", draft)
+
+    # ---------------- 8.1b. МЕСТО ПО ДНЯМ (если выбрано несколько мест) ----------------
+    if state == "STEP_DAY_LOCATIONS":
+        places = draft_places(draft)
+        days = [int(d) for d in draft.get("training_days") or []]
+        by_day = parse_day_locations(clean_text, days, places)
+        if by_day is None:
+            return _reprompt(state, draft)
+        _set_day_locations(draft, by_day)
+        ack = f"📍 Места по дням: {format_day_locations(by_day)}.\n({format_location_split(by_day)})"
+        return _after_equipment_and_schedule(user_id, draft, ack)
 
     # ---------------- 8.2. ДИАПАЗОН ВЕСОВ ГАНТЕЛЕЙ / БЛИНОВ (если есть) ----------------
     if state == "STEP_WEIGHTS_RANGE":
@@ -893,19 +1304,47 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
         return _after_schedule(user_id, draft, ack)
 
     # ---------------- СМЕНА РАСПИСАНИЯ ПО КОМАНДЕ /schedule (анкета заново не проходится) ----------------
-    if state == "EDIT_SCHEDULE":
+    if state in ("EDIT_SCHEDULE", "EDIT_DAY_LOCATIONS"):
         if low in ("отмена", "/cancel", "cancel"):
             db.update_fsm_state(user_id, "ACTIVE", {})
             return "Ок, расписание не менял.", None
-        schedule = parse_schedule(clean_text)
-        if schedule is None:
-            return _reprompt(state, draft)
+        places = locations.ordered(db.get_location_equipment(user_id))
+
+        if state == "EDIT_SCHEDULE":
+            schedule = parse_mixed_schedule(clean_text, places) if len(places) > 1 else parse_schedule(clean_text)
+            if schedule is None:
+                return _reprompt(state, draft)
+            if len(places) > 1 and not schedule.get("locations_by_day"):
+                # дни приняты, но где тренироваться в каждый из них — спросим отдельно (расписание пока не записываем)
+                db.set_fsm(user_id, "EDIT_DAY_LOCATIONS", {
+                    "edit_days": schedule["days"],
+                    "edit_minutes": {str(d): m for d, m in schedule["minutes_by_day"].items()},
+                    "locations": places,
+                })
+                return day_locations_prompt(schedule["days"], places), get_step_keyboard("EDIT_DAY_LOCATIONS", {})
+            by_day = schedule.get("locations_by_day")
+        else:
+            days = [int(d) for d in draft.get("edit_days") or []]
+            by_day = parse_day_locations(clean_text, days, places)
+            if by_day is None:
+                return _reprompt(state, draft)
+            schedule = {"days": days, "minutes_by_day": {int(k): int(v) for k, v in (draft.get("edit_minutes") or {}).items()}}
+
         old = db.get_user_profile(user_id) or {}
-        db.save_schedule(user_id, schedule["days"], schedule["minutes_by_day"])
+        # Одно место — все дни там; места, в которых атлет бывает, закреплены анкетой
+        if not by_day:
+            by_day = {d: (places[0] if places else locations.primary_location(locations.locations_by_day(old))) for d in schedule["days"]}
+        old_locations = locations.day_locations(old)
+        db.save_schedule(user_id, schedule["days"], schedule["minutes_by_day"], by_day)
         db.update_fsm_state(user_id, "ACTIVE", {})
         msg = f"✅ Расписание обновлено: {format_schedule_short(schedule)}.\n🔔 Напоминания придут по новым дням."
+        if len(set(by_day.values())) > 1 or len(places) > 1:
+            msg += f"\n📍 {format_day_locations(by_day)}."
+        new_locations = [by_day[d] for d in sorted(by_day)]
         if old.get("days_per_week") and old["days_per_week"] != len(schedule["days"]):
             msg += "\nЧисло тренировок в неделю изменилось — чтобы программа это учла, пересобери её: /generate да"
+        elif old_locations != new_locations and len(places) > 1:
+            msg += "\nМеста тренировок по дням изменились — чтобы программа под них подстроилась, пересобери её: /generate да"
         return msg, None
 
     # ---------------- 8.3. ЖЕЛАЕМЫЙ СПЛИТ (только опытные) ----------------
