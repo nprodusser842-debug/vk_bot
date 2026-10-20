@@ -251,6 +251,10 @@ def init_db():
         _ensure_column(cursor, "profiles", "refresh_next_offer", "TEXT")
         _ensure_column(cursor, "profiles", "locations_by_day", "TEXT DEFAULT '{}'")
         _ensure_column(cursor, "program_exercises", "location", "TEXT")
+        # Второй вариант упражнения (прямой/Z-гриф, прямая/канатная рукоять): чередуется с основным по неделям
+        _ensure_column(cursor, "program_exercises", "alt_exercise_id", "TEXT")
+        _ensure_column(cursor, "program_exercises", "alt_target_weight", "REAL")
+        _ensure_column(cursor, "programs", "variant_week", "INTEGER DEFAULT 0")
         _ensure_column(cursor, "programs", "overview", "TEXT")
         _ensure_column(cursor, "programs", "parent_program_id", "INTEGER")
         _ensure_column(cursor, "programs", "change_reason", "TEXT")
@@ -749,6 +753,8 @@ def _program_rows(days_data: List[Dict[str, Any]]) -> list:
                 ex.get("rest_seconds", 90),
                 ex.get("notes", ""),
                 day.get("location") if day.get("location") in _LOCATIONS else None,
+                ex.get("alt_exercise_id") or None,
+                float(ex["alt_target_weight"]) if ex.get("alt_target_weight") else None,
             ))
     return rows
 
@@ -756,9 +762,27 @@ def _program_rows(days_data: List[Dict[str, Any]]) -> list:
 _INSERT_EXERCISES_SQL = """
     INSERT INTO program_exercises
     (program_id, day_name, day_order, exercise_order, exercise_id, exercise_name,
-     sets, reps, target_weight, rir, rest_seconds, notes, location)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     sets, reps, target_weight, rir, rest_seconds, notes, location, alt_exercise_id, alt_target_weight)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
+
+
+def swap_program_variants(program_id: int, week_index: int, swaps: List[Dict[str, Any]]) -> None:
+    """
+    Меняет в упражнениях программы основной и второй вариант местами (смена недели) и запоминает номер недели.
+    swaps — [{"id": id строки program_exercises, "exercise_id", "exercise_name", "target_weight",
+              "alt_exercise_id", "alt_target_weight"}] — уже посчитанные значения (логика выбора — в core.variants).
+    """
+    with get_connection(immediate=True) as conn:
+        for s in swaps:
+            conn.execute(
+                "UPDATE program_exercises SET exercise_id = ?, exercise_name = ?, target_weight = ?, "
+                "alt_exercise_id = ?, alt_target_weight = ? WHERE id = ? AND program_id = ?",
+                (s["exercise_id"], s["exercise_name"], float(s["target_weight"]),
+                 s["alt_exercise_id"], float(s["alt_target_weight"]) if s.get("alt_target_weight") else None,
+                 int(s["id"]), program_id),
+            )
+        conn.execute("UPDATE programs SET variant_week = ? WHERE id = ?", (int(week_index), program_id))
 
 
 def save_program(

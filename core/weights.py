@@ -189,6 +189,11 @@ RELATED_WEIGHT_RATIOS = {
     "romanian_deadlift_barbell": [("romanian_deadlift_dumbbells", 2.4)],
     "dumbbell_row_bench": [("barbell_row", 0.4)],
     "barbell_row": [("dumbbell_row_bench", 2.2)],
+    # Варианты, которые чередуются по неделям (core.variants): Z-гриф и канат обычно легче прямого грифа/рукояти
+    "biceps_curl_ez_bar": [("biceps_curl_barbell", 0.85)],
+    "biceps_curl_barbell": [("biceps_curl_ez_bar", 1.1)],
+    "triceps_pushdown_rope": [("triceps_pushdown_cable", 0.85)],
+    "triceps_pushdown_cable": [("triceps_pushdown_rope", 1.1)],
 }
 MAX_ESTIMATE_DEVIATION = 1.6   # вес от модели, отличающийся от оценки больше чем в столько раз, считаем ошибкой модели
 

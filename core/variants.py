@@ -1,0 +1,123 @@
+"""
+Чередование вариантов одного движения по неделям: бицепс — прямой гриф / Z-гриф, трицепс на блоке — прямая / канатная
+рукоять. Варианты — разные упражнения (у каждого свой вес и прогрессия), поэтому в строке программы лежит вариант
+ТЕКУЩЕЙ недели (с его весом), а второй вариант и его вес хранятся рядом (alt_exercise_id / alt_target_weight).
+Смена недели просто меняет их местами, так что остальной код (отчёты, прогрессия, показ) работает как раньше.
+
+Неделя считается от даты создания программы: 1-я неделя — первые 7 дней. Вариант на неделю один для всех дней программы.
+"""
+
+import datetime
+import logging
+from typing import Any, Dict, Iterable, List, Optional
+
+from core import exercises_db, weights
+from db import database as db
+
+log = logging.getLogger("trainer-bot.variants")
+
+
+def week_index(created: datetime.date, today: datetime.date) -> int:
+    """Номер недели программы: 0 — первые 7 дней, 1 — следующие и т. д."""
+    return max(0, (today - created).days // 7)
+
+
+def _created_date(prog: Dict[str, Any]) -> Optional[datetime.date]:
+    try:
+        return datetime.date.fromisoformat(str(prog.get("created_at") or "")[:10])
+    except ValueError:
+        return None
+
+
+def alt_variant_id(exercise_id: Optional[str], available_ids: Optional[Iterable[str]] = None) -> Optional[str]:
+    """
+    Второй вариант того же движения, который атлет может выполнить (available_ids — id доступных ему упражнений;
+    None — не проверять). None — у упражнения нет вариантов или второй недоступен (нет Z-грифа/блока, травма).
+    """
+    group = (exercises_db.EXERCISES_BY_ID.get(exercise_id or "") or {}).get("variant_group")
+    if not group:
+        return None
+    allowed = None if available_ids is None else set(available_ids)
+    for ex in exercises_db.EXERCISE_LIBRARY:
+        if ex.get("variant_group") == group and ex["id"] != exercise_id and (allowed is None or ex["id"] in allowed):
+            return ex["id"]
+    return None
+
+
+def attach_alternates(
+    days: List[Dict[str, Any]], available_ids: Optional[Iterable[str]] = None,
+    weights_range: Optional[dict] = None,
+) -> None:
+    """
+    Для упражнений-вариантов программы (нормализованные days, меняются на месте): во всех днях ставит ОДИН основной
+    вариант на каждое движение (тот, что встретился первым) и записывает второй вариант с оценкой его веса.
+    Если второго варианта у атлета нет, упражнение остаётся как есть — без чередования.
+    """
+    primary: Dict[str, str] = {}              # variant_group -> id основного варианта
+    known: Dict[str, float] = {}              # id -> первый ненулевой вес из программы
+    for day in days:
+        for ex in day["exercises"]:
+            lib = exercises_db.EXERCISES_BY_ID.get(ex.get("exercise_id") or "") or {}
+            group = lib.get("variant_group")
+            if not group:
+                continue
+            primary.setdefault(group, ex["exercise_id"])
+            if ex["target_weight"] > 0:
+                known.setdefault(ex["exercise_id"], ex["target_weight"])
+
+    for day in days:
+        for ex in day["exercises"]:
+            lib = exercises_db.EXERCISES_BY_ID.get(ex.get("exercise_id") or "") or {}
+            group = lib.get("variant_group")
+            if not group:
+                continue
+            main_id = primary[group]
+            alt_id = alt_variant_id(main_id, available_ids)
+            if main_id != ex["exercise_id"]:
+                # другой вариант того же движения на другом дне: вариант на неделю один для всех дней
+                ex["exercise_id"] = main_id
+                ex["exercise_name"] = exercises_db.EXERCISES_BY_ID[main_id]["name"]
+                ex["target_weight"] = known.get(main_id, ex["target_weight"])
+            if not alt_id:
+                ex["alt_exercise_id"], ex["alt_target_weight"] = None, None
+                continue
+            alt_weight = known.get(alt_id) or weights.estimate_related_weight(alt_id, known) or 0.0
+            if alt_weight:
+                alt = {"exercise_id": alt_id, "exercise_name": exercises_db.EXERCISES_BY_ID[alt_id]["name"]}
+                alt_weight = weights.snap_weight(alt_weight, weights.exercise_kind(alt), weights_range)
+            ex["alt_exercise_id"], ex["alt_target_weight"] = alt_id, alt_weight or None
+
+
+def sync_week(user_id: int, today: datetime.date) -> bool:
+    """
+    Приводит активную программу к варианту текущей недели. Возвращает True, если варианты поменялись местами.
+    Безопасно вызывать сколько угодно раз: пока неделя та же, ничего не происходит.
+    """
+    prog = db.get_active_program(user_id)
+    if not prog:
+        return False
+    created = _created_date(prog)
+    if created is None:
+        return False
+    current = week_index(created, today)
+    stored = int(prog.get("variant_week") or 0)
+    if current == stored:
+        return False
+
+    swaps: List[Dict[str, Any]] = []
+    if (current - stored) % 2:   # вариантов два: нечётная разница недель — меняем, чётная — всё как было
+        for day in prog["days"]:
+            for ex in day["exercises"]:
+                alt_id = ex.get("alt_exercise_id")
+                if not alt_id or alt_id not in exercises_db.EXERCISES_BY_ID:
+                    continue
+                swaps.append({
+                    "id": ex["id"],
+                    "exercise_id": alt_id,
+                    "exercise_name": exercises_db.EXERCISES_BY_ID[alt_id]["name"],
+                    "target_weight": ex.get("alt_target_weight") or 0.0,
+                    "alt_exercise_id": ex.get("exercise_id"),
+                    "alt_target_weight": ex.get("target_weight"),
+                })
+    db.swap_program_variants(prog["id"], current, swaps)
+    return bool(swaps)
