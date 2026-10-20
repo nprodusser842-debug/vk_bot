@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from core import balance, docs, exercises_db, llm, locations, progress, technique, weights
+from core import balance, docs, exercises_db, llm, locations, progress, technique, variants, weights
 from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message, format_weights_constraint
 from db import database as db
 
@@ -52,27 +52,35 @@ def fmt_weight(w: float, needs_weight: bool = False) -> str:
     return "вес подбери сам" if needs_weight else "свой вес"
 
 
-def exercise_cells(ex: Dict[str, Any], weight: Optional[float] = None) -> Tuple[str, str, str, str, str]:
-    """Упражнение как набор ячеек: (название, вес, подходы×повторы, отдых, RIR)."""
+def exercise_cells(
+    ex: Dict[str, Any], weight: Optional[float] = None, both_variants: bool = False
+) -> Tuple[str, str, str, str, str]:
+    """
+    Упражнение как набор ячеек: (название, вес, подходы×повторы, отдых, RIR).
+    both_variants — для показа всей программы: у упражнения с чередованием в названии оба варианта через дробь.
+    """
     w = ex["target_weight"] if weight is None else weight
+    name = (variants.both_variants_name(ex) if both_variants else None) or ex["exercise_name"]
     rest = ex.get("rest_seconds") or 90
     rest_txt = f"{rest // 60} мин" if rest >= 120 and rest % 60 == 0 else f"{rest} с"
     rir = 2 if ex.get("rir") is None else ex["rir"]
-    return ex["exercise_name"], fmt_weight(w, _needs_weight(ex)), f"{ex['sets']}×{ex['reps']}", rest_txt, str(rir)
+    return name, fmt_weight(w, _needs_weight(ex)), f"{ex['sets']}×{ex['reps']}", rest_txt, str(rir)
 
 
-def fmt_exercise_line(ex: Dict[str, Any], weight: Optional[float] = None) -> str:
-    name, w, sets_reps, rest, rir = exercise_cells(ex, weight)
+def fmt_exercise_line(ex: Dict[str, Any], weight: Optional[float] = None, both_variants: bool = False) -> str:
+    name, w, sets_reps, rest, rir = exercise_cells(ex, weight, both_variants)
     line = f"{name} | {w} | {sets_reps} | отдых {rest} | RIR {rir}"
     url = technique.video_url_for(ex)
     return f"{line} | ▶️ {url}" if url else line
 
 
-def doc_rows(exercises: List[Dict[str, Any]], weights: Optional[Dict[int, float]] = None) -> List[Tuple[Any, ...]]:
+def doc_rows(
+    exercises: List[Dict[str, Any]], weights: Optional[Dict[int, float]] = None, both_variants: bool = False
+) -> List[Tuple[Any, ...]]:
     """Строки таблицы Word: если для упражнения есть видео техники, название становится гиперссылкой."""
     rows = []
     for ex in exercises:
-        cells = exercise_cells(ex, (weights or {}).get(ex["id"]))
+        cells = exercise_cells(ex, (weights or {}).get(ex["id"]), both_variants)
         url = technique.video_url_for(ex)
         rows.append(((cells[0], url), *cells[1:]) if url else cells)
     return rows
@@ -81,6 +89,14 @@ def doc_rows(exercises: List[Dict[str, Any]], weights: Optional[Dict[int, float]
 PLAN_IN_FILE_HINT = "📎 План на следующую тренировку — в файле ниже."
 DOC_FOOTER = ("Для гантелей вес указан на одну гантель. Техника упражнений — команда /technique в чате с тренером. "
               "Подробности и отчёты — там же.")
+
+
+VARIANTS_FOOTER = (" Упражнения с двумя вариантами через дробь (прямой гриф / Z-гриф, прямая / канатная рукоять) "
+                   "чередуются по неделям: вариант на текущую неделю указан рядом, вес у каждого варианта свой.")
+
+
+def _has_variants(prog: Dict[str, Any]) -> bool:
+    return any(ex.get("alt_exercise_id") for d in prog["days"] for ex in d["exercises"])
 
 
 def program_intro(prog: Dict[str, Any]) -> List[Tuple[str, List[str]]]:
@@ -105,8 +121,8 @@ def program_document(prog: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "filename": f"{docs.safe_filename(prog['title'], 'Программа')}.docx",
         "title": prog["title"],
-        "sections": [(day_title(d, emoji=False), doc_rows(d["exercises"])) for d in prog["days"]],
-        "footer": DOC_FOOTER,
+        "sections": [(day_title(d, emoji=False), doc_rows(d["exercises"], both_variants=True)) for d in prog["days"]],
+        "footer": DOC_FOOTER + (VARIANTS_FOOTER if _has_variants(prog) else ""),
         "intro": program_intro(prog),
     }
 
@@ -129,7 +145,9 @@ def format_program_for_view(prog: Optional[Dict[str, Any]]) -> str:
     for day in prog["days"]:
         lines.append(f"\n— {day_title(day)} —")
         for i, ex in enumerate(day["exercises"], start=1):
-            lines.append(f"{i}. {fmt_exercise_line(ex)}")
+            lines.append(f"{i}. {fmt_exercise_line(ex, both_variants=True)}")
+    if _has_variants(prog):
+        lines.append("\n" + VARIANTS_FOOTER.strip())
     return "\n".join(lines)
 
 

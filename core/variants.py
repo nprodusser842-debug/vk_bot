@@ -9,6 +9,7 @@
 
 import datetime
 import logging
+import re
 from typing import Any, Dict, Iterable, List, Optional
 
 from core import exercises_db, weights
@@ -46,12 +47,14 @@ def alt_variant_id(exercise_id: Optional[str], available_ids: Optional[Iterable[
 
 def attach_alternates(
     days: List[Dict[str, Any]], available_ids: Optional[Iterable[str]] = None,
-    weights_range: Optional[dict] = None,
+    weights_range: Optional[dict] = None, known_weights: Optional[Dict[str, float]] = None,
 ) -> None:
     """
     Для упражнений-вариантов программы (нормализованные days, меняются на месте): во всех днях ставит ОДИН основной
     вариант на каждое движение (тот, что встретился первым) и записывает второй вариант с оценкой его веса.
     Если второго варианта у атлета нет, упражнение остаётся как есть — без чередования.
+    known_weights {id: вес} — уже известные рабочие веса (прежняя программа, включая её вторые варианты): вес второго
+    варианта берётся оттуда, а не оценивается.
     """
     primary: Dict[str, str] = {}              # variant_group -> id основного варианта
     known: Dict[str, float] = {}              # id -> первый ненулевой вес из программы
@@ -64,6 +67,7 @@ def attach_alternates(
             primary.setdefault(group, ex["exercise_id"])
             if ex["target_weight"] > 0:
                 known.setdefault(ex["exercise_id"], ex["target_weight"])
+    extra = {k: w for k, w in (known_weights or {}).items() if w and w > 0}
 
     for day in days:
         for ex in day["exercises"]:
@@ -81,7 +85,7 @@ def attach_alternates(
             if not alt_id:
                 ex["alt_exercise_id"], ex["alt_target_weight"] = None, None
                 continue
-            alt_weight = known.get(alt_id) or weights.estimate_related_weight(alt_id, known) or 0.0
+            alt_weight = known.get(alt_id) or extra.get(alt_id) or weights.estimate_related_weight(alt_id, known) or 0.0
             if alt_weight:
                 alt = {"exercise_id": alt_id, "exercise_name": exercises_db.EXERCISES_BY_ID[alt_id]["name"]}
                 alt_weight = weights.snap_weight(alt_weight, weights.exercise_kind(alt), weights_range)
@@ -121,3 +125,29 @@ def sync_week(user_id: int, today: datetime.date) -> bool:
                 })
     db.swap_program_variants(prog["id"], current, swaps)
     return bool(swaps)
+
+
+def _split_name(ex_id: str) -> tuple:
+    """«Сгибание … стоя (Z-гриф)» -> («Сгибание … стоя», «Z-гриф»)."""
+    name = exercises_db.EXERCISES_BY_ID[ex_id]["name"]
+    m = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", name)
+    return (m.group(1), m.group(2)) if m else (name, "")
+
+
+def both_variants_name(ex: Dict[str, Any]) -> Optional[str]:
+    """
+    Название упражнения с обоими вариантами через дробь для показа всей программы:
+    «Сгибание рук на бицепс со штангой стоя (прямой гриф / Z-гриф) — на этой неделе: Z-гриф».
+    None — у упражнения нет второго варианта (показываем обычное название).
+    """
+    main_id, alt_id = ex.get("exercise_id"), ex.get("alt_exercise_id")
+    if not main_id or not alt_id or main_id not in exercises_db.EXERCISES_BY_ID or alt_id not in exercises_db.EXERCISES_BY_ID:
+        return None
+    order = [e["id"] for e in exercises_db.EXERCISE_LIBRARY]
+    first, second = sorted((main_id, alt_id), key=order.index)
+    base, label_first = _split_name(first)
+    _, label_second = _split_name(second)
+    _, label_now = _split_name(main_id)
+    if not label_first or not label_second:
+        return None
+    return f"{base} ({label_first} / {label_second}) — на этой неделе: {label_now}"

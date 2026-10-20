@@ -4,12 +4,14 @@ import datetime
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_bot import DbTestCase  # noqa: E402  (подменяет vk_api и БД так же, как остальные тесты)
 
-from core import exercises_db, variants  # noqa: E402
+from core import coach, exercises_db, generator, llm, reminders, variants  # noqa: E402
 from db import database as db  # noqa: E402
+from handlers import router  # noqa: E402
 
 BARBELL, EZ = "biceps_curl_barbell", "biceps_curl_ez_bar"
 STRAIGHT, ROPE = "triceps_pushdown_cable", "triceps_pushdown_rope"
@@ -121,6 +123,74 @@ class SyncWeekTest(DbTestCase):
     def test_no_program_is_fine(self):
         db.get_or_create_user(91)
         self.assertFalse(variants.sync_week(91, START))
+
+
+class Stage2Test(DbTestCase):
+    UID = 95
+    WEEK2 = datetime.datetime(2026, 10, 19, 10, 0)   # понедельник, 2-я неделя программы
+
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(self.UID)
+        db.finish_onboarding(self.UID, {"goal": "hypertrophy", "training_days": [0], "days_per_week": 1},
+                             ["bodyweight", "barbell", "ez_bar", "cable_crossover"])
+        days = [{"day_name": "День 1", "exercises": [_ex(BARBELL, 40.0), _ex("bench_press_barbell", 80.0)]}]
+        variants.attach_alternates(days, ALL_IDS)
+        db.save_program(self.UID, "Тест", "custom", days)
+        with db.get_connection(immediate=True) as conn:
+            conn.execute("UPDATE programs SET created_at = ? WHERE user_id = ?", (f"{START} 09:00:00", self.UID))
+
+    def test_program_view_shows_both_variants_and_current_one(self):
+        text = coach.format_program_for_view(db.get_active_program(self.UID))
+        self.assertIn("(прямой гриф / Z-гриф) — на этой неделе: прямой гриф", text)
+        self.assertIn("чередуются по неделям", text)
+        self.assertIn("Жим", text)
+        variants.sync_week(self.UID, START + datetime.timedelta(days=7))
+        text = coach.format_program_for_view(db.get_active_program(self.UID))
+        self.assertIn("(прямой гриф / Z-гриф) — на этой неделе: Z-гриф", text)
+
+    def test_word_file_and_plain_lines_differ_only_by_both_variants_flag(self):
+        prog = db.get_active_program(self.UID)
+        ex = prog["days"][0]["exercises"][0]
+        self.assertEqual(coach.exercise_cells(ex)[0], exercises_db.EXERCISES_BY_ID[BARBELL]["name"])   # план тренировки — как раньше
+        self.assertIn("/ Z-гриф", coach.exercise_cells(ex, both_variants=True)[0])
+        doc = coach.program_document(prog)
+        first_cell = doc["sections"][0][1][0][0]
+        first_cell = first_cell[0] if isinstance(first_cell, tuple) else first_cell
+        self.assertIn("прямой гриф / Z-гриф", first_cell)
+        self.assertIn("чередуются по неделям", doc["footer"])
+
+    def test_message_on_new_week_switches_variant(self):
+        sent = []
+        router.handle_message(self.UID, "/my_program", self.WEEK2, lambda t, k=None: sent.append(t))
+        self.assertIn("на этой неделе: Z-гриф", "\n".join(sent))
+        self.assertEqual(db.get_active_program(self.UID)["days"][0]["exercises"][0]["exercise_id"], EZ)
+
+    def test_morning_reminder_switches_variant(self):
+        sent = []
+        reminders.send_morning_reminders(self.WEEK2, lambda uid, text: sent.append(uid))
+        self.assertEqual(sent, [self.UID])
+        self.assertEqual(db.get_active_program(self.UID)["days"][0]["exercises"][0]["exercise_id"], EZ)
+
+    def test_custom_program_gets_alt_only_when_second_variant_is_available(self):
+        raw = {"title": "Моя", "days": [{"day_name": "Д1", "exercises": [
+            {"exercise_id": BARBELL, "exercise_name": "Бицепс", "sets": 3, "reps": "10", "target_weight": 30}]}]}
+        with mock.patch.object(llm, "chat_json", return_value=raw):
+            prog = generator.parse_custom_program(self.UID, "бицепс 3х10 30")
+        ex = prog["days"][0]["exercises"][0]
+        self.assertEqual((ex["alt_exercise_id"], ex["alt_target_weight"]), (EZ, 25.5))
+        # без Z-грифа второго варианта нет — чередования не будет
+        with mock.patch.object(llm, "chat_json", return_value=raw), \
+                mock.patch.object(db, "get_user_equipment", return_value=["bodyweight", "barbell"]):
+            prog = generator.parse_custom_program(self.UID, "бицепс 3х10 30")
+        self.assertIsNone(prog["days"][0]["exercises"][0]["alt_exercise_id"])
+
+    def test_rebuild_keeps_weight_of_the_other_variant(self):
+        current = db.get_active_program(self.UID)
+        current["days"][0]["exercises"][0]["alt_target_weight"] = 33.0   # атлет вырос на втором варианте
+        new = {"days": [{"day_name": "День 1", "exercises": [_ex(EZ, 0.0)]}]}
+        generator._carry_weights(new, current, keep_day_names=True)
+        self.assertEqual(new["days"][0]["exercises"][0]["target_weight"], 33.0)
 
 
 if __name__ == "__main__":

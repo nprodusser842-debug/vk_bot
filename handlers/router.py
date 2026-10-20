@@ -13,7 +13,7 @@ import time
 from collections import deque
 from typing import Callable, Deque, Dict, Optional, Tuple
 
-from core import coach, docs, generator, llm, technique
+from core import coach, docs, generator, llm, technique, variants
 from db import database as db
 from handlers import changes, lifecycle, onboarding
 
@@ -200,6 +200,14 @@ def _deliver_doc(doc: Optional[dict], send_file: SendFile, send: Send, fallback_
 # Сценарии
 # ======================================================================
 
+def _sync_variants(user_id: int, now: datetime.datetime) -> None:
+    """Новая неделя программы — меняем варианты бицепса/трицепса (прямой/Z-гриф, прямая/канатная рукоять)."""
+    try:
+        variants.sync_week(user_id, now.date())
+    except Exception:
+        log.exception("Не удалось сменить вариант упражнений для %s", user_id)
+
+
 def _generate_program(user_id: int, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     if not _take_llm_slot(user_id, now.date().isoformat()):
         send(DAILY_LIMIT_TEXT)
@@ -375,6 +383,7 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
         return
 
     user = db.get_or_create_user(user_id)
+    _sync_variants(user_id, now)
 
     if low in ("/help", "помощь") and user["fsm_state"] == "ACTIVE":
         send(HELP_TEXT)

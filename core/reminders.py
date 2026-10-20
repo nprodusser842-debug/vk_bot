@@ -15,7 +15,7 @@ import logging
 import os
 from typing import Callable, Optional
 
-from core import coach
+from core import coach, variants
 from db import database as db
 
 log = logging.getLogger("trainer-bot.reminders")
@@ -82,6 +82,7 @@ def _send_for_weekday(kind: str, weekday: int, local_date: str, build_text: Call
         if not db.claim_reminder(user_id, local_date, kind):
             continue  # уже отправляли сегодня этот тип напоминания
         try:
+            variants.sync_week(user_id, datetime.date.fromisoformat(local_date))
             send(user_id, build_text(user_id))
             sent += 1
         except Exception:

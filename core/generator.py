@@ -10,7 +10,7 @@ import logging
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
-from core import balance, exercises_db, llm, locations, progress, weights
+from core import balance, exercises_db, llm, locations, progress, variants, weights
 from core.prompt import (
     CUSTOM_PROGRAM_PROMPT, build_adjustment_prompt, build_generation_prompt, build_rebuild_prompt,
 )
@@ -234,6 +234,36 @@ def _apply_day_locations(prog: dict, profile: dict, current: Optional[dict] = No
     return prog
 
 
+def _attach_variants(
+    prog: dict, user_id: int, profile: Optional[dict], excluded_ids: Iterable[str] = (), current: Optional[dict] = None,
+) -> dict:
+    """
+    Второй вариант для упражнений с чередованием по неделям (прямой/Z-гриф, прямая/канатная рукоять): записывается,
+    только если он доступен атлету (оборудование, травмы, исключения; в смешанной программе — во всех местах дней).
+    Вес второго варианта берётся из прежней программы (current), иначе оценивается от основного.
+    """
+    profile = profile or {}
+    equipment = db.get_user_equipment(user_id)
+    kwargs = dict(injuries=profile.get("injuries"), allow_axial=profile.get("allow_axial", True), exclude_ids=excluded_ids)
+    available = {e["id"] for e in exercises_db.get_available_exercises(equipment, **kwargs)}
+    if locations.is_mixed(profile):
+        by_loc = profile.get("location_equipment") or locations.equipment_by_location(
+            profile, db.get_location_equipment(user_id), equipment)
+        for day in prog["days"]:
+            loc_equipment = by_loc.get(day.get("location"))
+            if loc_equipment is not None:
+                available &= {e["id"] for e in exercises_db.get_available_exercises(loc_equipment, **kwargs)}
+    known: Dict[str, float] = {}
+    for d in (current or {}).get("days", []):
+        for ex in d["exercises"]:
+            if ex.get("exercise_id") and ex["target_weight"] > 0:
+                known.setdefault(ex["exercise_id"], ex["target_weight"])
+            if ex.get("alt_exercise_id") and ex.get("alt_target_weight"):
+                known.setdefault(ex["alt_exercise_id"], ex["alt_target_weight"])
+    variants.attach_alternates(prog["days"], available, profile.get("weights_range"), known_weights=known)
+    return prog
+
+
 def generate_program_for_user(user_id: int) -> dict:
     """
     Составляет программу под профиль и инвентарь пользователя. Бросает ValueError / llm.LLMError.
@@ -270,7 +300,8 @@ def generate_program_for_user(user_id: int) -> dict:
         except (llm.LLMError, ValueError) as exc:  # исправление не вышло — остаёмся с первой версией
             log.warning("Исправление перекоса не удалось: %s", exc)
     prog = _apply_day_locations(prog, profile)
-    return _strip_excluded(prog, db.get_exclusions(user_id, datetime.date.today().isoformat()))
+    prog = _strip_excluded(prog, db.get_exclusions(user_id, datetime.date.today().isoformat()))
+    return _attach_variants(prog, user_id, profile, excluded_ids)
 
 
 def _excluded_ids(exclusions: List[Dict[str, Any]]) -> set:
@@ -348,6 +379,11 @@ def _carry_weights(prog: Dict[str, Any], current: Dict[str, Any], keep_day_names
         for d in current["days"]
     }
     all_by_id = {k: w for d in old_by_id.values() for k, w in d.items()}
+    # Второй вариант чередуемого упражнения (core.variants) тоже уже «известен»: его вес не теряется при пересборке
+    for d in current["days"]:
+        for ex in d["exercises"]:
+            if ex.get("alt_exercise_id") and ex.get("alt_target_weight"):
+                all_by_id.setdefault(ex["alt_exercise_id"], ex["alt_target_weight"])
     new_exercises: List[Dict[str, Any]] = []
     for i, new_day in enumerate(prog["days"]):
         old_day = current["days"][i] if keep_day_names and i < len(current["days"]) else None
@@ -510,6 +546,7 @@ def adjust_program(user_id: int, request: str, today: Optional[datetime.date] = 
     # у упражнений, которые остались в программе, сохраняется текущий рабочий вес.
     new_exercises = _carry_weights(prog, current, keep_day_names=True)
     _fix_new_weights(prog, new_exercises, wr, db.get_weight_history(user_id))
+    _attach_variants(prog, user_id, profile, excluded_ids, current)
     prog["overview"] = prog["overview"] or current.get("overview")
     return {"status": status, "message": message or "Готово, программа обновлена.", "program": prog,
             "exclude": _parse_exclusions(raw.get("exclude"), today)}
@@ -615,6 +652,7 @@ def rebuild_program(
                     ex["target_weight"] = weights.snap_weight(float(value), weights.exercise_kind(ex), wr)
                     new_exercises = [n for n in new_exercises if n is not ex]
     _fix_new_weights(prog, new_exercises, wr, db.get_weight_history(user_id))
+    _attach_variants(prog, user_id, profile, excluded_ids, current)
     prog["overview"] = prog["overview"] or current.get("overview")
     diff = program_diff(current, prog)
     return {
@@ -630,4 +668,5 @@ def parse_custom_program(user_id: int, raw_text: str) -> dict:
         {"role": "system", "content": CUSTOM_PROGRAM_PROMPT},
         {"role": "user", "content": f"Вот программа атлета:\n{raw_text[:MAX_CUSTOM_PROGRAM_CHARS]}"},
     ]
-    return normalize_program(llm.chat_json(messages, temperature=0.1, max_tokens=5000))
+    prog = normalize_program(llm.chat_json(messages, temperature=0.1, max_tokens=5000))
+    return _attach_variants(prog, user_id, db.get_user_profile(user_id))
