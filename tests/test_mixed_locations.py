@@ -1,0 +1,170 @@
+"""
+Тесты смешанных программ (зал + улица + дом): места по дням, инвентарь по местам, генерация, сохранение.
+Запуск из корня проекта:  python -m unittest discover -s tests -v   (сеть и ключи не нужны: модель подменяется)
+"""
+
+import copy
+import datetime
+import unittest
+from unittest import mock
+
+import test_bot  # noqa: F401  (подставляет заглушку vk_api и общий каркас тестов)
+from test_bot import ALL_EQUIPMENT, DbTestCase, _ex
+
+from core import generator, llm, locations, prompt
+from db import database as db
+
+UID = 90
+STREET_EQUIPMENT = ["bodyweight", "pullup_bar", "dip_bars"]
+MON = datetime.datetime(2026, 10, 12, 10, 0)  # Пн — зал; Ср — улица; Пт — зал
+
+
+def mixed_profile(**extra):
+    return {
+        "goal": "hypertrophy", "age": 27, "height": 180, "weight": 80, "sex": "male", "training_exp": "intermediate",
+        "training_days": [0, 2, 4], "session_minutes_by_day": {0: 60, 2: 60, 4: 60},
+        "locations_by_day": {0: "gym", 2: "street", 4: "gym"}, "location_type": "mixed",
+        "location_equipment": {"gym": ALL_EQUIPMENT, "street": STREET_EQUIPMENT},
+        **extra,
+    }
+
+
+GYM_DAY_A = [_ex("bench_press_barbell", 3, 60), _ex("barbell_row", 3, 50), _ex("back_squat", 3, 70),
+             _ex("lateral_raises_dumbbells"), _ex("biceps_curl_dumbbells"), _ex("plank")]
+STREET_DAY = [_ex("pushups_floor", 4), _ex("pullups", 4), _ex("dips_chest", 3)]
+GYM_DAY_B = [_ex("overhead_press_barbell", 3, 40), _ex("lat_pulldown", 3, 50), _ex("romanian_deadlift_barbell", 3, 60),
+             _ex("incline_dumbbell_press"), _ex("rear_delt_dumbbell_fly"), _ex("leg_curl_machine")]
+
+
+def program(street_day=STREET_DAY):
+    return {"title": "Микс", "overview": "Зал + улица", "days": copy.deepcopy([
+        {"day_name": "День 1", "exercises": GYM_DAY_A},
+        {"day_name": "День 2", "exercises": street_day},
+        {"day_name": "День 3", "exercises": GYM_DAY_B},
+    ])}
+
+
+class LocationsModuleTest(unittest.TestCase):
+    def test_by_day_and_mixed_flags(self):
+        profile = mixed_profile()
+        self.assertEqual(locations.locations_by_day(profile), {0: "gym", 2: "street", 4: "gym"})
+        self.assertEqual(locations.day_locations(profile), ["gym", "street", "gym"])
+        self.assertTrue(locations.is_mixed(profile))
+        self.assertEqual(locations.location_type_for(locations.locations_by_day(profile)), "mixed")
+        self.assertEqual(locations.primary_location({0: "gym", 2: "street", 4: "gym"}), "gym")
+
+    def test_old_profile_without_places_is_single_location(self):
+        old = {"training_days": [0, 3], "location_type": "home"}
+        self.assertEqual(locations.day_locations(old), ["home", "home"])
+        self.assertFalse(locations.is_mixed(old))
+
+    def test_next_slot_location_and_date(self):
+        profile = mixed_profile()
+        self.assertEqual(locations.location_of_date(profile, MON.date()), "gym")
+        self.assertEqual(locations.location_of_date(profile, datetime.date(2026, 10, 14)), "street")
+        self.assertIsNone(locations.location_of_date(profile, datetime.date(2026, 10, 13)))
+        self.assertEqual(locations.next_slot_location(profile, datetime.date(2026, 10, 13)), "street")
+
+    def test_all_three_places_are_supported(self):
+        profile = {"training_days": [0, 2, 4], "locations_by_day": {0: "gym", 2: "home", 4: "street"}}
+        self.assertEqual(locations.location_type_for(locations.locations_by_day(profile)), "mixed")
+        self.assertEqual(locations.ordered(locations.day_locations(profile)), ["gym", "home", "street"])
+
+
+class MixedStorageTest(DbTestCase):
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(UID)
+        db.finish_onboarding(UID, mixed_profile(), ALL_EQUIPMENT)
+
+    def test_profile_roundtrip(self):
+        profile = db.get_user_profile(UID)
+        self.assertEqual(profile["location_type"], "mixed")
+        self.assertEqual(profile["locations_by_day"], {0: "gym", 2: "street", 4: "gym"})
+        self.assertEqual(db.get_location_equipment(UID)["street"], sorted(STREET_EQUIPMENT))
+
+    def test_program_days_keep_location(self):
+        prog = program()
+        for day, loc in zip(prog["days"], ["gym", "street", "gym"]):
+            day["location"] = loc
+        db.save_program(UID, prog["title"], "ai_generated", prog["days"])
+        saved = db.get_active_program(UID)
+        self.assertEqual([d["location"] for d in saved["days"]], ["gym", "street", "gym"])
+
+    def test_save_schedule_keeps_places_of_existing_days(self):
+        db.save_schedule(UID, [0, 2, 5], {0: 60, 2: 60, 5: 45})
+        profile = db.get_user_profile(UID)
+        self.assertEqual(profile["locations_by_day"][0], "gym")
+        self.assertEqual(profile["locations_by_day"][2], "street")
+        self.assertIn(5, profile["locations_by_day"])
+
+    def test_save_schedule_with_single_place_resets_type(self):
+        db.save_schedule(UID, [0, 2], {0: 60, 2: 60}, {0: "home", 2: "home"})
+        self.assertEqual(db.get_user_profile(UID)["location_type"], "home")
+
+
+class MixedGenerationTest(DbTestCase):
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(UID)
+        db.finish_onboarding(UID, mixed_profile(), ALL_EQUIPMENT)
+
+    def test_prompt_has_sections_per_place_and_day_locations(self):
+        with mock.patch.object(llm, "chat_json", return_value=program()) as m:
+            generator.generate_program_for_user(UID)
+        system = m.call_args.args[0][0]["content"]
+        self.assertIn("МЕСТО «gym»", system)
+        self.assertIn("МЕСТО «street»", system)
+        self.assertIn("место: Улица [street]", system)
+        self.assertIn('"location"', system)
+
+    def test_days_get_places_from_schedule(self):
+        with mock.patch.object(llm, "chat_json", return_value=program()):
+            prog = generator.generate_program_for_user(UID)
+        self.assertEqual([d["location"] for d in prog["days"]], ["gym", "street", "gym"])
+
+    def test_model_error_wrong_place_is_retried_then_stripped(self):
+        bad_street = STREET_DAY + [_ex("barbell_row", 3, 50)]   # штанги на улице нет
+        with mock.patch.object(llm, "chat_json", side_effect=[program(bad_street), program(bad_street)]) as m:
+            prog = generator.generate_program_for_user(UID)
+        self.assertEqual(m.call_count, 2)
+        self.assertIn("проходит на улице", m.call_args_list[1].args[0][-1]["content"])
+        street = prog["days"][1]
+        self.assertEqual(street["location"], "street")
+        self.assertNotIn("barbell_row", [e["exercise_id"] for e in street["exercises"]])
+
+    def test_day_with_only_impossible_exercises_is_an_error(self):
+        only_barbell = [_ex("barbell_row", 3, 50), _ex("back_squat", 3, 70)]
+        with mock.patch.object(llm, "chat_json", return_value=program(only_barbell)):
+            with self.assertRaises(ValueError):
+                generator.generate_program_for_user(UID)
+
+    def test_single_place_profile_is_unchanged(self):
+        db.get_or_create_user(91)
+        db.finish_onboarding(91, {"goal": "hypertrophy", "age": 25, "height": 180, "weight": 80, "sex": "male",
+                                  "training_days": [0, 2, 4], "location_type": "gym"}, ALL_EQUIPMENT)
+        with mock.patch.object(llm, "chat_json", return_value=program()) as m:
+            prog = generator.generate_program_for_user(91)
+        self.assertNotIn("МЕСТО «", m.call_args.args[0][0]["content"])
+        self.assertTrue(all("location" not in d for d in prog["days"]))
+
+    def test_adjust_keeps_places(self):
+        prog = program()
+        for day, loc in zip(prog["days"], ["gym", "street", "gym"]):
+            day["location"] = loc
+        db.save_program(UID, prog["title"], "ai_generated", prog["days"], overview="x")
+        answer = {"status": "applied", "message": "Ок", "title": "Микс", "days": program()["days"]}
+        with mock.patch.object(llm, "chat_json", return_value=answer):
+            result = generator.adjust_program(UID, "больше плечам", MON.date())
+        self.assertEqual([d["location"] for d in result["program"]["days"]], ["gym", "street", "gym"])
+
+
+class MixedPromptTest(unittest.TestCase):
+    def test_single_place_prompt_has_no_mixed_rule(self):
+        profile = {"training_days": [0, 2], "location_type": "gym", "injuries": [], "allow_axial": True,
+                   "session_minutes": 60, "goal": "hypertrophy"}
+        self.assertNotIn("СМЕШАННАЯ ПРОГРАММА", prompt.build_generation_prompt(profile, ["barbell"], "список"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,7 +10,7 @@ import logging
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
-from core import balance, exercises_db, llm, progress, weights
+from core import balance, exercises_db, llm, locations, progress, weights
 from core.prompt import (
     CUSTOM_PROGRAM_PROMPT, build_adjustment_prompt, build_generation_prompt, build_rebuild_prompt,
 )
@@ -148,6 +148,92 @@ def _check_balance(prog: dict, profile: dict, equipment: list, excluded_ids: Ite
     )["issues"]
 
 
+def _library_context(user_id: int, profile: dict, excluded_ids: Iterable[str]):
+    """
+    Инвентарь и список упражнений для промпта. Для смешанной программы у каждого места свой инвентарь:
+    в profile кладётся location_equipment, а список упражнений делится на разделы по местам.
+    Возвращает (общий инвентарь, текст библиотеки).
+    """
+    equipment = db.get_user_equipment(user_id)
+    if not locations.is_mixed(profile):
+        text = exercises_db.format_library_summary_for_prompt(
+            available_equipment=equipment, injuries=profile["injuries"], allow_axial=profile["allow_axial"],
+            exclude_ids=excluded_ids,
+        )
+        return equipment, text
+    by_loc = locations.equipment_by_location(profile, db.get_location_equipment(user_id), equipment)
+    profile["location_equipment"] = by_loc
+    text = exercises_db.format_library_summary_by_location(
+        by_loc, injuries=profile["injuries"], allow_axial=profile["allow_axial"], exclude_ids=excluded_ids,
+    )
+    return equipment, text
+
+
+def _program_day_locations(prog: dict, profile: dict, current: Optional[dict] = None) -> Optional[List[str]]:
+    """
+    Места дней новой программы: i-й день программы — место i-го дня расписания (так же, как длительность дня).
+    Если число дней не совпало с расписанием, а прежняя программа была с местами — берём места прежней по порядку.
+    None — программа не смешанная (место у дней не хранится).
+    """
+    if not locations.is_mixed(profile):
+        return None
+    scheduled = locations.day_locations(profile)
+    if len(scheduled) == len(prog["days"]):
+        return scheduled
+    if current:
+        previous = [locations.day_location_of(d) for d in current["days"]]
+        if len(previous) == len(prog["days"]) and all(previous):
+            return previous
+    return None
+
+
+def _location_issues(prog: dict, profile: dict, locs: Optional[List[str]]) -> list:
+    """Упражнения с id из библиотеки, для которых в месте дня нет оборудования (модель ошиблась разделом списка)."""
+    if not locs:
+        return []
+    by_loc = profile.get("location_equipment") or {}
+    issues = []
+    for i, (day, loc) in enumerate(zip(prog["days"], locs), start=1):
+        available = by_loc.get(loc)
+        if available is None:
+            continue
+        for ex in day["exercises"]:
+            lib = exercises_db.EXERCISES_BY_ID.get(ex.get("exercise_id") or "")
+            missing = exercises_db.missing_equipment(lib, available) if lib else []
+            if missing:
+                issues.append(
+                    f"день {i} проходит {locations.place(loc)}, а упражнение «{ex['exercise_name']}» требует "
+                    f"({', '.join(missing)}), чего там нет — замени на упражнение из раздела этого места"
+                )
+    return issues
+
+
+def _apply_day_locations(prog: dict, profile: dict, current: Optional[dict] = None) -> dict:
+    """
+    Последняя гарантия для смешанной программы: каждому дню — место из расписания, а упражнения, которых
+    в этом месте выполнить нельзя, убираются. Если день остался бы пустым — ValueError (лучше отказ, чем невыполнимая тренировка).
+    """
+    locs = _program_day_locations(prog, profile, current)
+    if not locs:
+        return prog
+    by_loc = profile.get("location_equipment") or {}
+    for day, loc in zip(prog["days"], locs):
+        day["location"] = loc
+        available = by_loc.get(loc)
+        if available is None:
+            continue
+        kept = []
+        for ex in day["exercises"]:
+            lib = exercises_db.EXERCISES_BY_ID.get(ex.get("exercise_id") or "")
+            if lib and exercises_db.missing_equipment(lib, available):
+                continue
+            kept.append(ex)
+        if not kept:
+            raise ValueError(f"В дне «{day['day_name']}» ({locations.label(loc, emoji=False)}) не осталось выполнимых упражнений")
+        day["exercises"] = kept
+    return prog
+
+
 def generate_program_for_user(user_id: int) -> dict:
     """
     Составляет программу под профиль и инвентарь пользователя. Бросает ValueError / llm.LLMError.
@@ -156,24 +242,21 @@ def generate_program_for_user(user_id: int) -> dict:
     profile = db.get_user_profile(user_id)
     if profile is None:
         raise ValueError("Профиль пользователя не найден — анкета не завершена")
-    equipment = db.get_user_equipment(user_id)
     excluded_ids = _excluded_ids(db.get_exclusions(user_id, datetime.date.today().isoformat()))
-
-    library_text = exercises_db.format_library_summary_for_prompt(
-        available_equipment=equipment,
-        injuries=profile["injuries"],
-        allow_axial=profile["allow_axial"],
-        exclude_ids=excluded_ids,
-    )
+    equipment, library_text = _library_context(user_id, profile, excluded_ids)
     messages = [
         {"role": "system", "content": build_generation_prompt(profile, equipment, library_text)},
         {"role": "user", "content": "Составь программу. Ответ — JSON."},
     ]
     weights_range = profile.get("weights_range")
+
+    def issues_of(p: dict) -> list:
+        return _check_balance(p, profile, equipment, excluded_ids) + _location_issues(p, profile, _program_day_locations(p, profile))
+
     raw = llm.chat_json(messages, temperature=0.4, max_tokens=5000)
     prog = normalize_program(raw, weights_range)
 
-    issues = _check_balance(prog, profile, equipment, excluded_ids)
+    issues = issues_of(prog)
     if issues:
         log.info("Перекосы в программе пользователя %s: %s — прошу модель исправить", user_id, issues)
         retry_messages = messages + [
@@ -182,10 +265,11 @@ def generate_program_for_user(user_id: int) -> dict:
         ]
         try:
             fixed = normalize_program(llm.chat_json(retry_messages, temperature=0.3, max_tokens=5000), weights_range)
-            if len(_check_balance(fixed, profile, equipment, excluded_ids)) < len(issues):
+            if len(issues_of(fixed)) < len(issues):
                 prog = fixed
         except (llm.LLMError, ValueError) as exc:  # исправление не вышло — остаёмся с первой версией
             log.warning("Исправление перекоса не удалось: %s", exc)
+    prog = _apply_day_locations(prog, profile)
     return _strip_excluded(prog, db.get_exclusions(user_id, datetime.date.today().isoformat()))
 
 
@@ -313,6 +397,7 @@ def _program_json_for_model(prog: Dict[str, Any]) -> str:
     days = [
         {
             "day_name": d["day_name"],
+            **({"location": d["location"]} if locations.day_location_of(d) else {}),
             "exercises": [
                 {
                     "exercise_id": ex.get("exercise_id"),
@@ -358,13 +443,9 @@ def adjust_program(user_id: int, request: str, today: Optional[datetime.date] = 
     if profile is None or current is None:
         raise ValueError("Нет профиля или активной программы")
     today = today or datetime.date.today()
-    equipment = db.get_user_equipment(user_id)
     exclusions = db.get_exclusions(user_id, today.isoformat())
     excluded_ids = _excluded_ids(exclusions)
-    library_text = exercises_db.format_library_summary_for_prompt(
-        available_equipment=equipment, injuries=profile["injuries"], allow_axial=profile["allow_axial"],
-        exclude_ids=excluded_ids,
-    )
+    equipment, library_text = _library_context(user_id, profile, excluded_ids)
     excl_block = (
         "\nИСКЛЮЧЁННЫЕ УПРАЖНЕНИЯ (атлет не может или не хочет их делать, не ставь их):\n" + _exclusions_text(exclusions) + "\n"
         if exclusions else ""
@@ -423,6 +504,7 @@ def adjust_program(user_id: int, request: str, today: Optional[datetime.date] = 
                            "Я оставил программу прежней. Попробуй сформулировать иначе, например, «чуть больше» вместо «убери совсем».",
             }
 
+    prog = _apply_day_locations(prog, profile, current)
     prog = _strip_excluded(prog, exclusions)
     # Дни — на тех же местах и с теми же названиями (по ним ведётся цикл тренировок и история отчётов);
     # у упражнений, которые остались в программе, сохраняется текущий рабочий вес.
@@ -477,15 +559,11 @@ def rebuild_program(
     today = today or datetime.date.today()
     progress.refresh_profile_base_lifts(user_id, skip=tuple(explicit_lifts or ()))  # силовые — из истории отчётов
     profile = db.get_user_profile(user_id)
-    equipment = db.get_user_equipment(user_id)
     exclusions = db.get_exclusions(user_id, today.isoformat())
     excluded_ids = _excluded_ids(exclusions)
     wr = profile.get("weights_range")
 
-    library_text = exercises_db.format_library_summary_for_prompt(
-        available_equipment=equipment, injuries=profile["injuries"], allow_axial=profile["allow_axial"],
-        exclude_ids=excluded_ids,
-    )
+    equipment, library_text = _library_context(user_id, profile, excluded_ids)
     messages = [
         {"role": "system", "content": build_rebuild_prompt(
             profile, equipment, library_text, _program_json_for_model(current),
@@ -498,6 +576,7 @@ def rebuild_program(
     def issues_of(p: dict) -> list:
         found = _check_balance(p, profile, equipment, excluded_ids)
         found += [f"упражнение «{n}» атлет исключил — убери его" for n in _excluded_names_in(p, exclusions)]
+        found += _location_issues(p, profile, _program_day_locations(p, profile, current))
         if expected_days and len(p["days"]) != expected_days:
             found.append(f"в программе {len(p['days'])} дн., а по расписанию нужно ровно {expected_days}")
         return found
@@ -523,6 +602,7 @@ def rebuild_program(
     if expected_days and len(prog["days"]) != expected_days:
         raise ValueError(f"Модель не уложилась в {expected_days} дн. по расписанию")
 
+    prog = _apply_day_locations(prog, profile, current)
     prog = _strip_excluded(prog, exclusions)
     # Тот же состав дней — прежние названия на тех же местах (цикл тренировок продолжается без сброса)
     new_exercises = _carry_weights(prog, current, keep_day_names=len(prog["days"]) == len(current["days"]))
