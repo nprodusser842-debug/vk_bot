@@ -321,6 +321,11 @@ def cmd_rollback(user_id: int, confirmed: bool, now: datetime.datetime, send, se
              "накопленные с момента обновления, я перенесу. Если уверен — напиши «/rollback да».")
         return
     now_weights = progress.current_weights(current)
+    # вес второго варианта (бицепс/трицепс чередуются по неделям) тоже накоплен — переносим и его
+    for day in current["days"]:
+        for ex in day["exercises"]:
+            if ex.get("alt_exercise_id") and ex.get("alt_target_weight"):
+                now_weights.setdefault(ex["alt_exercise_id"], float(ex["alt_target_weight"]))
     carried = {
         ex["id"]: now_weights[db.exercise_key(ex.get("exercise_id"), ex["exercise_name"])]
         for day in parent["days"] for ex in day["exercises"]

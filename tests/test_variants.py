@@ -9,7 +9,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_bot import DbTestCase  # noqa: E402  (подменяет vk_api и БД так же, как остальные тесты)
 
-from core import coach, exercises_db, generator, llm, reminders, variants  # noqa: E402
+from core import coach, exercises_db, generator, llm, prompt, reminders, variants  # noqa: E402
 from db import database as db  # noqa: E402
 from handlers import router  # noqa: E402
 
@@ -247,6 +247,71 @@ class NextWorkoutVariantTest(DbTestCase):
         self.assertEqual(w[day["exercises"][0]["id"]], 34.0)
         self.assertEqual(day["exercises"][0]["exercise_id"], BARBELL)
         self.assertEqual(view["exercises"][1]["exercise_id"], "bench_press_barbell")   # остальное без изменений
+
+
+class ProgressionAcrossWeeksTest(DbTestCase):
+    """Чередование не смешивает веса: каждый вариант прогрессирует отдельно и возвращается со своим весом."""
+    UID = 97
+    MON1, MON2, MON3 = (datetime.datetime(2026, 10, d, 10, 0) for d in (12, 19, 26))
+
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(self.UID)
+        db.finish_onboarding(self.UID, {"goal": "hypertrophy", "training_days": [0], "days_per_week": 1},
+                             ["bodyweight", "barbell", "ez_bar", "cable_crossover"])
+        days = [{"day_name": "День 1", "exercises": [_ex(BARBELL, 40.0)]}]
+        variants.attach_alternates(days, ALL_IDS)
+        db.save_program(self.UID, "Тест", "custom", days)
+        with db.get_connection(immediate=True) as conn:
+            conn.execute("UPDATE programs SET created_at = ? WHERE user_id = ?", (f"{START} 09:00:00", self.UID))
+
+    def report(self, now, ex_id, new_weight):
+        variants.sync_week(self.UID, now.date())      # как делает роутер перед обработкой сообщения
+        name = exercises_db.EXERCISES_BY_ID[ex_id]["name"]
+        result = {"status": "ok", "day_name": "День 1", "message": "Принято",
+                  "updates": [{"exercise_name": name, "new_weight": new_weight}]}
+        with mock.patch.object(llm, "chat_json", return_value=result) as m:
+            coach.process_workout_report(self.UID, "бицепс", now)
+        return m.call_args[0][0][1]["content"]
+
+    def row(self):
+        ex = db.get_active_program(self.UID)["days"][0]["exercises"][0]
+        return ex["exercise_id"], ex["target_weight"], ex["alt_exercise_id"], ex["alt_target_weight"]
+
+    def test_each_variant_progresses_on_its_own_week(self):
+        self.report(self.MON1, BARBELL, 42.5)
+        self.assertEqual(self.row(), (BARBELL, 42.5, EZ, 34.0))            # вырос только прямой гриф
+        seen = self.report(self.MON2, EZ, 35.0)
+        self.assertIn(exercises_db.EXERCISES_BY_ID[EZ]["name"], seen)       # модель видит в плане Z-гриф недели 2
+        self.assertEqual(self.row(), (EZ, 35.0, BARBELL, 42.5))            # вес Z-грифа вырос, прямой гриф ждёт свою неделю
+        variants.sync_week(self.UID, self.MON3.date())
+        self.assertEqual(self.row(), (BARBELL, 42.5, EZ, 35.0))            # на 3-й неделе прямой гриф со своим весом
+
+    def test_model_sees_only_current_week_variant(self):
+        seen = self.report(self.MON1, BARBELL, 40.0)
+        self.assertNotIn(exercises_db.EXERCISES_BY_ID[EZ]["name"], seen)
+
+    def test_progress_history_is_kept_per_variant(self):
+        self.report(self.MON1, BARBELL, 42.5)
+        self.report(self.MON2, EZ, 35.0)
+        history = db.get_weight_history(self.UID)
+        self.assertIn(BARBELL, history)
+        self.assertIn(EZ, history)
+        self.assertEqual(history[BARBELL][-1]["weight"], 42.5)             # у каждого варианта своя линия веса
+        self.assertEqual(history[EZ][-1]["weight"], 35.0)
+
+
+class PromptRulesTest(unittest.TestCase):
+    def test_generation_prompt_leaves_alternation_to_the_bot(self):
+        text = prompt.build_generation_prompt({"training_exp": "intermediate"}, ["barbell", "ez_bar"], "—")
+        self.assertIn("ВАРИАНТЫ ОДНОГО ДВИЖЕНИЯ", text)
+        self.assertIn("чередование по неделям", text)
+        self.assertIn("добавит сам бот", text)
+        self.assertNotIn("Допустимо чередовать варианты по дням", text)
+
+    def test_coach_prompt_knows_variants_rotate_weekly(self):
+        self.assertIn("чередует варианты по неделям", prompt.COACH_SYSTEM_PROMPT)
+        self.assertIn("5b. ВАРИАНТЫ", prompt.COACH_SYSTEM_PROMPT)
 
 
 if __name__ == "__main__":
