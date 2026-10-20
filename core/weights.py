@@ -124,20 +124,26 @@ def limit_progression(
     beginner: bool = False,
     plateau: bool = False,
     raised_last_time: bool = False,
+    after_skip: bool = False,
+    long_break: bool = False,
 ) -> float:
     """
     Страховка поверх ответа модели — прогрессия мягче там, где перегрузка вероятнее:
+      • после долгого перерыва (long_break): вес остаётся прежним, повышать рано;
       • новичок или большой вес: не чаще одного повышения за две тренировки (после повышения — вес прежний);
-      • новичок, большой вес или застой: прибавка не больше минимального доступного шага.
+      • новичок, большой вес, застой или пропущенная перед этим тренировка (after_skip): прибавка не больше
+        минимального доступного шага.
     Снижения веса и неизменный вес не трогает.
     """
     if old_w <= 0 or new_w <= old_w:
         return new_w
+    if long_break:
+        return old_w
     kind = exercise_kind(ex)
     heavy = is_heavy_weight(old_w, kind)
     if (beginner or heavy) and raised_last_time:
         return old_w
-    if beginner or heavy or plateau:
+    if beginner or heavy or plateau or after_skip:
         return min(new_w, round(old_w + min_step(kind, wr), 2))
     return new_w
 

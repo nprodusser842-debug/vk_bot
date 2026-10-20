@@ -42,31 +42,48 @@ def _expected_day_name(user_id: int) -> Optional[str]:
     if not prog:
         return None
     try:
-        name = coach.expected_day_name(prog, db.get_last_log(user_id, program_id=prog["id"]))
+        # цикл считается от последнего отчёта (у новой версии программы — от отчёта предшественницы), как в /next_workout
+        name = coach.expected_day_name(prog, db.get_cycle_log(user_id, prog))
         day = next((d for d in prog["days"] if d["day_name"] == name), None)
         return coach.day_title(day) if day else name
     except Exception:
         return None
 
 
+MISSED_NOTE = " Прошлую тренировку ты пропустил — не страшно, она переехала на этот день, программа сдвинулась."
+
+
+def _missed_note(user_id: int, today: datetime.date) -> str:
+    """Приписка, если после последнего отчёта была пропущена тренировка по расписанию (тихий пропуск без сообщения боту)."""
+    prog = db.get_active_program(user_id)
+    if not prog:
+        return ""
+    try:
+        return MISSED_NOTE if coach.missed_slots(user_id, db.get_cycle_log(user_id, prog), today) else ""
+    except Exception:
+        return ""
+
+
 def build_evening_text(user_id: int, tomorrow_weekday: int, today: str) -> str:
     profile = db.get_user_profile(user_id) or {}
-    today_weekday = datetime.date.fromisoformat(today).weekday()
+    today_date = datetime.date.fromisoformat(today)
     # Если сегодня тоже тренировка и отчёта по ней ещё нет, непонятно, какой день будет завтра — не гадаем
-    today_pending = today_weekday in (profile.get("training_days") or []) and not db.has_submitted_on(user_id, today)
+    today_pending = today_date.weekday() in (profile.get("training_days") or []) and not db.has_submitted_on(user_id, today)
     day = None if today_pending else _expected_day_name(user_id)
     day_part = f": {day}" if day else ""
+    note = "" if today_pending else _missed_note(user_id, today_date)
     return (
-        f"🔔 Завтра тренировка{day_part}{_minutes_hint(user_id, tomorrow_weekday)}. "
+        f"🔔 Завтра тренировка{day_part}{_minutes_hint(user_id, tomorrow_weekday)}.{note} "
         "Ляг пораньше, поешь заранее и подготовь форму 💪"
     )
 
 
-def build_morning_text(user_id: int, weekday: int) -> str:
+def build_morning_text(user_id: int, weekday: int, today: Optional[datetime.date] = None) -> str:
     day = _expected_day_name(user_id)
     day_part = f": {day}" if day else ""
+    note = _missed_note(user_id, today) if today else ""
     return (
-        f"☀️ Сегодня тренировка{day_part}{_minutes_hint(user_id, weekday)}. "
+        f"☀️ Сегодня тренировка{day_part}{_minutes_hint(user_id, weekday)}.{note} "
         "Тренировка на сегодня — по команде /next_workout, вся программа — /my_program. После тренировки пришли отчёт, и я пересчитаю веса."
     )
 
@@ -100,4 +117,5 @@ def send_evening_reminders(now: datetime.datetime, send: Send) -> int:
 def send_morning_reminders(now: datetime.datetime, send: Send) -> int:
     """Вызывать утром: предупреждает о тренировке СЕГОДНЯ."""
     weekday = now.weekday()
-    return _send_for_weekday("morning", weekday, now.date().isoformat(), lambda uid: build_morning_text(uid, weekday), send)
+    return _send_for_weekday(
+        "morning", weekday, now.date().isoformat(), lambda uid: build_morning_text(uid, weekday, now.date()), send)

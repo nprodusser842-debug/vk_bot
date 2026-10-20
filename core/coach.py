@@ -20,6 +20,8 @@ MAX_WEIGHT_JUMP_KG = 5.0       # защита от «галлюцинаций» 
 MAX_WEIGHT_KG = 600.0
 HISTORY_LOGS = 3
 HISTORY_ITEM_CHARS = 700
+MISSED_LOOKBACK_DAYS = 28      # пропущенные тренировки считаем не глубже чем на столько дней назад
+LONG_BREAK_DAYS = 14           # перерыв между отчётами дольше этого (с пропусками) — веса остаются прежними
 
 DAY_NAMES_RU = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 WEEKDAY_SHORT_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
@@ -185,6 +187,54 @@ def expected_day_name(prog: Dict[str, Any], last_log: Optional[Dict[str, Any]]) 
     return names[0]
 
 
+def _log_date(log_row: Optional[Dict[str, Any]]) -> Optional[datetime.date]:
+    try:
+        return datetime.date.fromisoformat(str((log_row or {}).get("workout_date") or "")[:10])
+    except ValueError:
+        return None
+
+
+def missed_slots(user_id: int, last_log: Optional[Dict[str, Any]], before: datetime.date) -> List[datetime.date]:
+    """
+    Тренировки по расписанию, пропущенные после последнего отчёта: даты тренировочных дней строго между датой
+    последнего отчёта и датой before, за которые отчёта нет. Без отчётов (атлет ещё не начинал) и без расписания — пусто.
+    Цикл дней программы от пропусков не сдвигается: следующим остаётся день, который не удалось провести, —
+    пропущенная тренировка просто переезжает на ближайший тренировочный день.
+    """
+    last_date = _log_date(last_log)
+    days = set((db.get_user_profile(user_id) or {}).get("training_days") or [])
+    if last_date is None or not days:
+        return []
+    start = max(last_date + datetime.timedelta(days=1), before - datetime.timedelta(days=MISSED_LOOKBACK_DAYS))
+    result = []
+    day = start
+    while day < before:
+        if day.weekday() in days and not db.has_submitted_on(user_id, day.isoformat()):
+            result.append(day)
+        day += datetime.timedelta(days=1)
+    return result
+
+
+def skip_note(missed: int, gap_days: int) -> Optional[str]:
+    """Подсказка модели в блоке прогресса: перед этой тренировкой были пропуски — нагрузку не форсируем."""
+    if not missed:
+        return None
+    if gap_days > LONG_BREAK_DAYS:
+        return (f"- ПРОПУСК: после прошлого отчёта прошло {gap_days} дн., пропущено тренировок: {missed}. "
+                "Это долгий перерыв: веса ВСЕХ упражнений оставь прежними, даже если отчёт идеальный, и в message "
+                "коротко объясни, что после перерыва возвращаемся без повышения.")
+    return (f"- ПРОПУСК: перед этой тренировкой пропущено тренировок: {missed} (прошлый отчёт был {gap_days} дн. назад). "
+            "Повышай вес не больше чем на минимальный шаг, а при малейших сомнениях оставь прежним; в message "
+            "коротко отметь, что после пропуска нагрузку не форсируем.")
+
+
+def skip_reply_note(day: Dict[str, Any]) -> str:
+    """Что бот делает с пропуском: считает код, а не модель, чтобы атлет всегда видел, куда переехала тренировка."""
+    return (f"🔁 «{day_title(day, emoji=False)}» не пропадает: перенёс её на ближайший тренировочный день, "
+            "следующие дни программы сдвигаются за ней. Веса остаются прежними, а при возвращении я повышаю их "
+            "не больше чем на минимальный шаг.")
+
+
 def _find_day(prog: Dict[str, Any], name: Optional[str]) -> Optional[Dict[str, Any]]:
     if not name:
         return None
@@ -339,10 +389,12 @@ def _match_updates(
     weights_range: Optional[Dict[str, Any]] = None,
     history: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     beginner: bool = False,
+    after_skip: bool = False,
+    long_break: bool = False,
 ) -> Dict[int, float]:
     """
     Сопоставляет обновления модели с упражнениями дня и отбрасывает неправдоподобные значения.
-    Прогрессия смягчается кодом: для новичков, на больших весах и при застое (см. weights.limit_progression).
+    Прогрессия смягчается кодом: для новичков, на больших весах, при застое и после пропуска (см. weights.limit_progression).
     """
     if not isinstance(raw_updates, list):
         return {}
@@ -366,6 +418,7 @@ def _match_updates(
         limited = weights.limit_progression(
             ex, new_w, old_w, weights_range, beginner=beginner,
             plateau=progress.in_plateau(points), raised_last_time=progress.raised_last_time(points),
+            after_skip=after_skip, long_break=long_break,
         )
         if limited != new_w:
             log.info("Прогрессия %s смягчена: %s -> %s", ex["exercise_name"], new_w, limited)
@@ -563,11 +616,21 @@ def process_workout_report(
         last_two = db.get_recent_logs(user_id, limit=2, program_id=prog["id"])
         prior = last_two[1] if len(last_two) > 1 else None
         expected = expected_day_name(prog, prior)
+        # пропуски считаем так же, как при исходном отчёте: между предыдущим отчётом и исправляемым
+        skip_floor_log, skip_target = prior, _log_date(previous_log) or datetime.date.fromisoformat(today)
     else:
         if db.has_submitted_on(user_id, today):
             return ("Отчёт за сегодня уже принят. Если нужно что-то поправить, напиши сообщение, "
                     "которое начинается с «Исправление:», например: «Исправление: присед был 95, а не 90».")
-        expected = expected_day_name(prog, db.get_cycle_log(user_id, prog))
+        cycle_log = db.get_cycle_log(user_id, prog)
+        expected = expected_day_name(prog, cycle_log)
+        skip_floor_log, skip_target = cycle_log, datetime.date.fromisoformat(today)
+
+    # Пропуски перед этой тренировкой: пропущенный день программы уже переехал на сегодня (цикл идёт от последнего
+    # отчёта), а нагрузку после пропуска не форсируем — повышение не больше минимального шага, после долгого перерыва нет
+    missed = missed_slots(user_id, skip_floor_log, skip_target)
+    gap_days = (skip_target - _log_date(skip_floor_log)).days if missed else 0
+    long_break = bool(missed) and gap_days > LONG_BREAK_DAYS
 
     date_line = f"[Дата отправки отчёта: {now.date().isoformat()}, {DAY_NAMES_RU[now.weekday()]}]"
     if report_date and report_date != now.date():
@@ -603,7 +666,9 @@ def process_workout_report(
             previous_report=previous_log["user_report"] if previous_log else None,
             weights_constraint=weights_constraint,
             athlete_level="новичок" if beginner else None,
-            progress_notes=progress_notes(prog, weight_history, beginner) or None,
+            progress_notes="\n".join(filter(None, [
+                skip_note(len(missed), gap_days), progress_notes(prog, weight_history, beginner),
+            ])) or None,
         )},
     ]
 
@@ -619,12 +684,15 @@ def process_workout_report(
     if status in ("incomplete", "need_day"):
         return message or "Уточни, пожалуйста, за какой день отчёт и по каким упражнениям."
     if status == "skipped":
-        # Пропуск тренировки: ничего не записываем, цикл дней не сдвигается, веса прежние
+        # Пропуск тренировки: отчёт не пишем, цикл дней не двигаем — пропущенный день переезжает на ближайшую
+        # тренировку, остальные идут за ним; веса прежние. Сообщение о пропуске в тренировочный день относим к
+        # сегодняшней тренировке, поэтому следующая — уже по расписанию после сегодняшнего дня.
         current = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
         upcoming = _day_by_name(prog, expected)
         upcoming, current = variants.plan_view(
-            prog, upcoming, current, next_workout_date(user_id, now.date(), include_today=_is_open_slot_today(user_id, now, report_date)))
+            prog, upcoming, current, next_workout_date(user_id, now.date(), include_today=False))
         message = message or "Принято, пропуск без упрёков. Главное — вернуться в режим."
+        message = f"{message}\n\n{skip_reply_note(upcoming)}"
         if doc_out is not None:
             doc_out.append(_plan_document("Ближайшая тренировка", upcoming, current))
             return f"{message}\n\n{PLAN_IN_FILE_HINT}"
@@ -653,7 +721,7 @@ def process_workout_report(
         prog, day,
         _match_updates(
             day, result.get("updates"), weights_before, profile.get("weights_range") if profile else None,
-            history=weight_history, beginner=beginner,
+            history=weight_history, beginner=beginner, after_skip=bool(missed), long_break=long_break,
         ),
     )
     weights_final = {**weights_before, **updates}
