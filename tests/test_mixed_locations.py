@@ -13,6 +13,7 @@ from test_bot import ALL_EQUIPMENT, DbTestCase, _ex
 
 from core import coach, generator, llm, locations, prompt, reminders
 from db import database as db
+from handlers import onboarding, router
 
 UID = 90
 STREET_EQUIPMENT = ["bodyweight", "pullup_bar", "dip_bars"]
@@ -69,6 +70,156 @@ class LocationsModuleTest(unittest.TestCase):
         profile = {"training_days": [0, 2, 4], "locations_by_day": {0: "gym", 2: "home", 4: "street"}}
         self.assertEqual(locations.location_type_for(locations.locations_by_day(profile)), "mixed")
         self.assertEqual(locations.ordered(locations.day_locations(profile)), ["gym", "home", "street"])
+
+
+class LocationParsersTest(unittest.TestCase):
+    P2 = ["gym", "street"]
+    P3 = ["gym", "home", "street"]
+    DAYS = [0, 2, 4]
+
+    def test_places_from_free_text(self):
+        parse = onboarding.parse_locations
+        self.assertEqual(parse("Зал + улица"), ["gym", "street"])
+        self.assertEqual(parse("дома и в зале"), ["gym", "home"])
+        self.assertEqual(parse("зал, дом и улица"), ["gym", "home", "street"])
+        self.assertEqual(parse("все три места"), ["gym", "home", "street"])
+        self.assertEqual(parse("улица"), ["street"])
+        self.assertEqual(parse("не знаю"), [])
+
+    def test_day_places_by_weekday_count_and_wishes(self):
+        parse = lambda text, places=None: onboarding.parse_day_locations(text, self.DAYS, places or self.P2)
+        self.assertEqual(parse("Пн зал, Ср улица, Пт зал"), {0: "gym", 2: "street", 4: "gym"})
+        self.assertEqual(parse("зал пн, пт; улица ср"), {0: "gym", 2: "street", 4: "gym"})
+        self.assertEqual(parse("Пн, Ср — зал, остальные улица"), {0: "gym", 2: "gym", 4: "street"})
+        self.assertEqual(parse("2 дня зал, 1 день улица"), {0: "gym", 2: "street", 4: "gym"})
+        self.assertEqual(parse("зал 2 раза, улица 1 раз по ср"), {0: "gym", 2: "street", 4: "gym"})
+        self.assertEqual(parse("Пн зал, Ср дом, Пт улица", self.P3), {0: "gym", 2: "home", 4: "street"})
+        self.assertEqual(parse("1 зал, 1 дом, 1 улица", self.P3), {0: "gym", 2: "home", 4: "street"})
+        self.assertEqual(parse("Распредели сам ✅"), {0: "gym", 2: "street", 4: "gym"})
+
+    def test_number_before_place_without_word_days(self):
+        # раньше «1 в зале, 2 на улице» молча превращалось в «2 зал, 1 улица»
+        by_day = onboarding.parse_day_locations("1 в зале, 2 на улице", self.DAYS, self.P2)
+        self.assertEqual(sorted(by_day.values()), ["gym", "street", "street"])
+
+    def test_wrong_input_is_rejected_not_guessed(self):
+        parse = lambda text: onboarding.parse_day_locations(text, self.DAYS, self.P2)
+        self.assertIsNone(parse("Вт улица"))            # такого дня нет в расписании
+        self.assertIsNone(parse("зал 1 улица 1"))       # 2 дня вместо 3
+        self.assertIsNone(parse("дом 3"))               # дом — не среди выбранных мест
+        self.assertIsNone(parse("как-нибудь"))
+
+    def test_schedule_with_places_in_one_message(self):
+        parse = onboarding.parse_mixed_schedule
+        r = parse("Пн зал 60, Ср улица 45, Пт дом 60", self.P3)
+        self.assertEqual((r["days"], r["minutes_by_day"], r["locations_by_day"]),
+                         ([0, 2, 4], {0: 60, 2: 45, 4: 60}, {0: "gym", 2: "street", 4: "home"}))
+        r = parse("2 дня зал, 1 день улица, по 60 минут", self.P2)
+        self.assertEqual((r["days"], r["locations_by_day"]), ([0, 2, 4], {0: "gym", 2: "street", 4: "gym"}))
+        r = parse("зал 2 дня в будни, улица 1 день в выходные по 60 минут", self.P2)
+        self.assertEqual(r["locations_by_day"], {0: "gym", 4: "gym", 6: "street"})
+        # места называть не обязательно — их спросят отдельным шагом
+        r = parse("Пн, Ср, Пт по 60 минут", self.P2)
+        self.assertIsNone(r["locations_by_day"])
+
+    def test_total_days_do_not_corrupt_minutes(self):
+        # раньше «4 дня» усреднялось с 75 и получалось 40 минут
+        r = onboarding.parse_mixed_schedule("4 дня: 2 дня зал и 2 дня улица, 75 минут", self.P2)
+        self.assertEqual(set(r["minutes_by_day"].values()), {75})
+        self.assertEqual(sorted(r["locations_by_day"].values()), ["gym", "gym", "street", "street"])
+
+    def test_bare_numbers_before_places_are_counts(self):
+        # раньше «2 зал 2 улица» читалось как «2 дня в неделю», и улица пропадала
+        r = onboarding.parse_mixed_schedule("2 зал 2 улица, по 75 минут", self.P2)
+        self.assertEqual(len(r["days"]), 4)
+        self.assertEqual(set(r["minutes_by_day"].values()), {75})
+        self.assertEqual(sorted(r["locations_by_day"].values()), ["gym", "gym", "street", "street"])
+
+    def test_minutes_next_to_place_are_not_counts(self):
+        r = onboarding.parse_mixed_schedule("Пн зал 90, Ср улица 60, Сб улица 45", self.P2)
+        self.assertEqual(r["minutes_by_day"], {0: 90, 2: 60, 5: 45})
+
+
+class MixedOnboardingFlowTest(DbTestCase):
+    HEAD = ["Привет", "Набор массы (гипертрофия)", "Мужской, 27 лет, 182 см, 84 кг",
+            "Новичок (до 6 месяцев)", "Все суставы здоровы ✅", "Нет"]
+
+    def run_flow(self, uid, texts):
+        sent = []
+        with mock.patch.object(llm, "chat_json", return_value=program()):
+            for t in texts:
+                router.handle_message(uid, t, MON, lambda text, keyboard=None: sent.append(text))
+        return sent
+
+    def test_places_then_days_by_count_then_program(self):
+        sent = self.run_flow(UID, self.HEAD + [
+            "Зал + улица", "Все", "Нет", "Пн, Ср, Пт по 60 минут", "2 дня зал, 1 день улица",
+            "Стандартный набор ✅", "Составить мне с нуля 🤖"])
+        self.assertTrue(any("где ты тренируешься в каждый из этих дней" in m.lower() for m in sent))
+        self.assertTrue(any("Программа готова" in m for m in sent))
+        profile = db.get_user_profile(UID)
+        self.assertEqual(profile["location_type"], "mixed")
+        self.assertEqual(profile["locations_by_day"], {0: "gym", 2: "street", 4: "gym"})
+        equipment = db.get_location_equipment(UID)
+        self.assertGreater(len(equipment["gym"]), len(equipment["street"]))
+        saved = db.get_active_program(UID)
+        self.assertEqual([d["location"] for d in saved["days"]], ["gym", "street", "gym"])
+        self.assertNotIn("barbell", [e["exercise_id"] for e in saved["days"][1]["exercises"]])
+
+    def test_places_named_in_schedule_message_skip_extra_question(self):
+        sent = self.run_flow(UID, self.HEAD + [
+            "Зал + улица", "Все", "Нет", "Пн зал 60, Ср улица 45, Пт зал 60"])
+        self.assertTrue(any("Пн — 🏋️ Зал, Ср — 🌳 Улица, Пт — 🏋️ Зал" in m for m in sent))
+        self.assertFalse(any("Места: зал, улица" in m for m in sent))   # отдельный вопрос про места по дням не задавался
+        self.assertEqual(db.get_or_create_user(UID)["fsm_state"], "STEP_WEIGHTS_RANGE")
+
+    def test_unclear_answer_is_asked_again_and_auto_split_works(self):
+        sent = self.run_flow(UID, self.HEAD + ["Зал + улица", "Все", "Нет", "Пн, Ср, Пт по 60 минут", "как получится"])
+        self.assertIn("Не получилось разобрать места", sent[-1])
+        self.assertEqual(db.get_or_create_user(UID)["fsm_state"], "STEP_DAY_LOCATIONS")
+        sent = self.run_flow(UID, [onboarding.AUTO_LOCATIONS_LABEL])
+        self.assertIn("Зал — 2 дня", sent[0])
+        self.assertEqual(db.get_or_create_user(UID)["fsm_state"], "STEP_WEIGHTS_RANGE")
+
+    def test_three_places(self):
+        self.run_flow(UID, self.HEAD + [
+            "Зал, дом и улица", "Все", "Нет", "Нет", "Пн зал, Ср дом, Пт улица", "Стандартный набор ✅",
+            "Составить мне с нуля 🤖"])
+        self.assertEqual(db.get_user_profile(UID)["locations_by_day"], {0: "gym", 2: "home", 4: "street"})
+        self.assertEqual(set(db.get_location_equipment(UID)), {"gym", "home", "street"})
+
+
+class MixedScheduleCommandTest(DbTestCase):
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(UID)
+        db.finish_onboarding(UID, mixed_profile(), ALL_EQUIPMENT)
+        prog = program()
+        db.save_program(UID, prog["title"], "ai_generated", prog["days"])
+
+    def run_flow(self, texts):
+        sent = []
+        for t in texts:
+            router.handle_message(UID, t, MON, lambda text, keyboard=None: sent.append(text))
+        return sent
+
+    def test_schedule_command_mentions_places(self):
+        sent = self.run_flow(["/schedule"])
+        self.assertIn("несколько мест", sent[0])
+
+    def test_change_places_and_get_rebuild_hint(self):
+        sent = self.run_flow(["/schedule", "Пн зал 60, Ср зал 60, Пт улица 60"])
+        profile = db.get_user_profile(UID)
+        self.assertEqual(profile["locations_by_day"], {0: "gym", 2: "gym", 4: "street"})
+        self.assertIn("/generate да", sent[-1])
+
+    def test_change_days_keeps_places_question(self):
+        sent = self.run_flow(["/schedule", "Пн, Вт, Чт, Сб по 60 минут"])
+        self.assertIn("Где ты тренируешься в каждый из этих дней", sent[-1])
+        sent = self.run_flow(["зал 2, улица 2"])
+        profile = db.get_user_profile(UID)
+        self.assertEqual(sorted(profile["locations_by_day"].values()), ["gym", "gym", "street", "street"])
+        self.assertIn("Расписание обновлено", sent[-1])
 
 
 class MixedStorageTest(DbTestCase):

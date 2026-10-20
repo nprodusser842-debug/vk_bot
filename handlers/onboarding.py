@@ -647,6 +647,7 @@ _UNIT = r"(?:дн\w*|ден\w*|раз\w*|трен\w*)"
 _LOCW = r"(зал\w*|тренажер\w*|дом\w*|улиц\w*|уличн\w*|площадк\w*|турник\w*|квартир\w*)"
 _COUNT_BEFORE = re.compile(rf"{_NUM}\s*{_UNIT}\s*(?:(?:в|на|во)\s+)?{_LOCW}")           # «2 дня зал», «3 раза в зале»
 _COUNT_AFTER = re.compile(rf"{_LOCW}\s*[-–—:=]?\s*(?:(?:по|ровно|примерно)\s+)?{_NUM}\s*{_UNIT}")  # «зал 2 раза», «улица — 1 день»
+_COUNT_BARE_BEFORE = re.compile(rf"(?<![\d.,]){_NUM}\s+(?:(?:в|на|во)\s+)?{_LOCW}")                    # «1 в зале, 2 на улице», «2 зал 1 улица»
 _COUNT_BARE = re.compile(rf"{_LOCW}\s*[-–—:=]?\s*(?:(?:по|ровно)\s+)?{_NUM}\b(?!\d)(?![.,]\d)(?!\s*(?:мин|ч\b|час))")  # «зал 2, улица 1»
 
 
@@ -714,7 +715,7 @@ def parse_location_counts(low: str, bare: bool = False) -> Tuple[Dict[str, int],
     """
     counts: Dict[str, int] = {}
     spans: list = []
-    regexes = [(_COUNT_BEFORE, 1, 2), (_COUNT_AFTER, 2, 1)] + ([(_COUNT_BARE, 2, 1)] if bare else [])
+    regexes = [(_COUNT_BEFORE, 1, 2), (_COUNT_AFTER, 2, 1)] + ([(_COUNT_BARE_BEFORE, 1, 2), (_COUNT_BARE, 2, 1)] if bare else [])
     for rx, num_group, loc_group in regexes:
         for m in rx.finditer(low):
             if any(m.start() < end and start < m.end() for start, end in spans):
@@ -864,6 +865,12 @@ def parse_mixed_schedule(text: str, place_list: list) -> Optional[dict]:
     """
     low = _norm(text)
     counts, cleaned = parse_location_counts(low, bare=False)
+    if not counts:
+        # «2 зал, 1 улица» без слов «дня/раза»: считаем это количеством, только если названы хотя бы два места с числами
+        # (одно число рядом с местом может быть и минутами, и днями)
+        bare_counts, bare_cleaned = parse_location_counts(low, bare=True)
+        if len(bare_counts) >= 2:
+            counts, cleaned = bare_counts, bare_cleaned
     if counts:
         total = sum(counts.values())
         if not 1 <= total <= 7 or set(counts) - set(place_list):
@@ -872,6 +879,8 @@ def parse_mixed_schedule(text: str, place_list: list) -> Optional[dict]:
         days = _days_for_counts(counts, wishes)
         by_day = _assign_by_counts(days, counts, wishes)
         cleaned = _LOC_RE.sub(" ", _DAYSET_RE.sub(" ", cleaned))
+        # «4 дня в неделю» — это число дней, а не минуты: убираем, иначе оно усредняется с настоящей длительностью
+        cleaned = re.sub(rf"{_NUM}\s*{_UNIT}(?:\s+в\s+недел\w*)?", " ", cleaned)
         minutes = parse_duration(cleaned) or DEFAULT_SESSION_MINUTES
         return {"days": days, "minutes_by_day": {d: minutes for d in days}, "locations_by_day": by_day}
     schedule = parse_schedule(text)
