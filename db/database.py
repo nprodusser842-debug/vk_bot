@@ -16,6 +16,7 @@ from typing import Any, Dict, Iterable, List, Optional
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fitness_bot.db")
 
 VALID_SOURCE_TYPES = {"custom", "ai_generated"}
+_LOCATIONS = ("gym", "home", "street")  # места тренировок (см. core.locations)
 
 
 @contextmanager
@@ -91,7 +92,8 @@ def init_db():
             allow_axial INTEGER DEFAULT 1,         -- Разрешена ли осевая нагрузка (0 - запрещена)
             other_sports TEXT,                     -- Описание других нагрузок (бег, борьба, физический труд)
             supplements TEXT,                      -- Креатин, протеин, фарма и т.д.
-            location_type TEXT,                    -- 'gym', 'home', 'street'
+            location_type TEXT,                    -- 'gym', 'home', 'street' или 'mixed' (несколько мест в расписании)
+            locations_by_day TEXT DEFAULT '{}',    -- JSON {"0": "gym", "2": "street"}: место тренировки по дням недели
             days_per_week INTEGER,                 -- Сколько дней в неделю готов тренироваться (1-7, сводно)
             session_minutes INTEGER,               -- Средняя желаемая длительность тренировки, минут (сводно)
             training_days TEXT DEFAULT '[]',       -- JSON-массив дней недели (0=Пн ... 6=Вс), нужен для напоминаний
@@ -117,6 +119,19 @@ def init_db():
             user_id INTEGER NOT NULL,
             equipment_tag TEXT NOT NULL,           -- например: 'barbell', 'dumbbells', 'cable_crossover'
             UNIQUE(user_id, equipment_tag),
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+
+        # 3b. Инвентарь по местам тренировок (смешанные программы: в зале, дома и на улице он разный).
+        #     user_equipment при этом хранит объединение — им пользуются проверки весов и старый код.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS location_equipment (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            location TEXT NOT NULL,                -- 'gym' | 'home' | 'street'
+            equipment_tag TEXT NOT NULL,
+            UNIQUE(user_id, location, equipment_tag),
             FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
         );
         """)
@@ -151,6 +166,7 @@ def init_db():
             rir INTEGER DEFAULT 2,                 -- Запас повторений
             rest_seconds INTEGER DEFAULT 90,       -- Время отдыха
             notes TEXT,
+            location TEXT,                         -- место дня ('gym' | 'home' | 'street'); NULL — не задано (старые/свои программы)
             FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE CASCADE
         );
         """)
@@ -233,6 +249,8 @@ def init_db():
         _ensure_column(cursor, "profiles", "muscle_prefs_text", "TEXT")
         _ensure_column(cursor, "profiles", "sports_load", "TEXT DEFAULT '[]'")
         _ensure_column(cursor, "profiles", "refresh_next_offer", "TEXT")
+        _ensure_column(cursor, "profiles", "locations_by_day", "TEXT DEFAULT '{}'")
+        _ensure_column(cursor, "program_exercises", "location", "TEXT")
         _ensure_column(cursor, "programs", "overview", "TEXT")
         _ensure_column(cursor, "programs", "parent_program_id", "INTEGER")
         _ensure_column(cursor, "programs", "change_reason", "TEXT")
@@ -347,6 +365,19 @@ def reset_fsm(user_id: int) -> None:
         )
 
 
+def _clean_locations_by_day(raw: Any) -> Dict[str, str]:
+    """{день недели: место} без мусора; ключи — строки (так их хранит JSON)."""
+    result: Dict[str, str] = {}
+    for day, location in (raw or {}).items():
+        try:
+            d = int(day)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= d <= 6 and location in _LOCATIONS:
+            result[str(d)] = location
+    return result
+
+
 def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags: Iterable[str]):
     """Завершает онбординг, сохраняя профиль, инвентарь и переключая пользователя в активный режим."""
     injuries_json = json.dumps(profile_data.get("injuries") or [], ensure_ascii=False)
@@ -432,12 +463,29 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
         # Анкета пройдена заново: «другие нагрузки» теперь описаны текстом, прежний структурный список спорта неактуален
         conn.execute("UPDATE profiles SET sports_load = '[]' WHERE user_id = ?", (user_id,))
 
+        # Места по дням недели (смешанные программы); у анкеты с одним местом это просто «все дни — одно место»
+        conn.execute(
+            "UPDATE profiles SET locations_by_day = ? WHERE user_id = ?",
+            (json.dumps(_clean_locations_by_day(profile_data.get("locations_by_day")), ensure_ascii=False), user_id),
+        )
+
         # 2. Сохраняем оборудование
         conn.execute("DELETE FROM user_equipment WHERE user_id = ?", (user_id,))
         conn.executemany(
             "INSERT INTO user_equipment (user_id, equipment_tag) VALUES (?, ?)",
             [(user_id, tag) for tag in tags],
         )
+
+        # 2b. Инвентарь по местам: {'gym': [...], 'street': [...]}; без него (старые данные) берётся общий список
+        conn.execute("DELETE FROM location_equipment WHERE user_id = ?", (user_id,))
+        for location, loc_tags in (profile_data.get("location_equipment") or {}).items():
+            if location not in _LOCATIONS:
+                continue
+            clean = sorted({t.strip() for t in loc_tags if t and t.strip()})
+            conn.executemany(
+                "INSERT INTO location_equipment (user_id, location, equipment_tag) VALUES (?, ?, ?)",
+                [(user_id, location, tag) for tag in clean],
+            )
 
         # 3. Переводим юзера в статус ACTIVE
         conn.execute(
@@ -462,6 +510,7 @@ def get_user_profile(user_id: int) -> Optional[Dict[str, Any]]:
         res["training_days"] = sorted({int(d) for d in _loads(res.get("training_days"), [])})
         minutes_by_day = _loads(res.get("session_minutes_by_day"), {})
         res["session_minutes_by_day"] = {int(k): int(v) for k, v in minutes_by_day.items()}
+        res["locations_by_day"] = {int(k): v for k, v in _clean_locations_by_day(_loads(res.get("locations_by_day"), {})).items()}
         res["weights_range"] = _loads(res.get("weights_range"), {})
         res["raw_weights_range"] = res.get("weights_range_text")
         res["reminders_enabled"] = bool(res.get("reminders_enabled", 1))
@@ -481,6 +530,22 @@ def get_user_equipment(user_id: int) -> List[str]:
             (user_id,),
         ).fetchall()
         return [r["equipment_tag"] for r in rows]
+
+
+def get_location_equipment(user_id: int) -> Dict[str, List[str]]:
+    """
+    Инвентарь по местам {'gym': [...], 'home': [...]}. Пусто, если анкета заполнена до смешанных программ
+    (тогда у всех мест общий инвентарь из get_user_equipment).
+    """
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT location, equipment_tag FROM location_equipment WHERE user_id = ? ORDER BY location, equipment_tag",
+            (user_id,),
+        ).fetchall()
+    result: Dict[str, List[str]] = {}
+    for r in rows:
+        result.setdefault(r["location"], []).append(r["equipment_tag"])
+    return result
 
 
 def set_reminders_enabled(user_id: int, enabled: bool) -> None:
@@ -521,16 +586,41 @@ def update_profile_fields(user_id: int, fields: Dict[str, Any]) -> None:
         )
 
 
-def save_schedule(user_id: int, days: List[int], minutes_by_day: Dict[int, int]) -> None:
-    """Меняет расписание тренировок в уже существующем профиле (дни недели 0=Пн..6=Вс + минуты по дням)."""
+def save_schedule(
+    user_id: int,
+    days: List[int],
+    minutes_by_day: Dict[int, int],
+    locations_by_day: Optional[Dict[int, str]] = None,
+) -> None:
+    """
+    Меняет расписание тренировок в уже существующем профиле (дни недели 0=Пн..6=Вс + минуты по дням).
+    locations_by_day — место каждого дня. Если не передано, дни, которые уже были в расписании, сохраняют своё место,
+    а новые получают самое частое место атлета.
+    """
     days = sorted({int(d) for d in days})
     minutes = {str(d): int(minutes_by_day[d]) for d in days}
     avg = round(sum(minutes.values()) / len(minutes)) if minutes else None
     with get_connection() as conn:
+        row = conn.execute(
+            "SELECT location_type, locations_by_day FROM profiles WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        old_by_day = _clean_locations_by_day(_loads(row["locations_by_day"], {})) if row else {}
+        if locations_by_day is not None:
+            chosen = _clean_locations_by_day(locations_by_day)
+        else:
+            fallback = row["location_type"] if row and row["location_type"] in _LOCATIONS else None
+            if not fallback and old_by_day:
+                fallback = max(sorted(set(old_by_day.values())), key=list(old_by_day.values()).count)
+            fallback = fallback or "gym"
+            chosen = {str(d): old_by_day.get(str(d), fallback) for d in days}
+        chosen = {d: loc for d, loc in chosen.items() if int(d) in days}
+        used = sorted(set(chosen.values()), key=_LOCATIONS.index)
+        location_type = "mixed" if len(used) > 1 else (used[0] if used else (row["location_type"] if row else None))
         conn.execute(
             "UPDATE profiles SET training_days = ?, session_minutes_by_day = ?, days_per_week = ?, "
-            "session_minutes = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
-            (json.dumps(days), json.dumps(minutes), len(days), avg, user_id),
+            "session_minutes = ?, locations_by_day = ?, location_type = COALESCE(?, location_type), "
+            "updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+            (json.dumps(days), json.dumps(minutes), len(days), avg, json.dumps(chosen), location_type, user_id),
         )
 
 
@@ -658,6 +748,7 @@ def _program_rows(days_data: List[Dict[str, Any]]) -> list:
                 ex.get("rir", 2),
                 ex.get("rest_seconds", 90),
                 ex.get("notes", ""),
+                day.get("location") if day.get("location") in _LOCATIONS else None,
             ))
     return rows
 
@@ -665,8 +756,8 @@ def _program_rows(days_data: List[Dict[str, Any]]) -> list:
 _INSERT_EXERCISES_SQL = """
     INSERT INTO program_exercises
     (program_id, day_name, day_order, exercise_order, exercise_id, exercise_name,
-     sets, reps, target_weight, rir, rest_seconds, notes)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     sets, reps, target_weight, rir, rest_seconds, notes, location)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -776,6 +867,7 @@ def get_active_program(user_id: int) -> Optional[Dict[str, Any]]:
                 days[key] = {
                     "day_name": r["day_name"],
                     "day_order": r["day_order"],
+                    "location": r["location"],
                     "exercises": [],
                 }
             days[key]["exercises"].append(dict(r))
@@ -798,7 +890,7 @@ def get_program(program_id: int) -> Optional[Dict[str, Any]]:
     days: Dict[Any, Dict[str, Any]] = {}
     for r in rows:
         key = (r["day_order"], r["day_name"])
-        days.setdefault(key, {"day_name": r["day_name"], "day_order": r["day_order"], "exercises": []})
+        days.setdefault(key, {"day_name": r["day_name"], "day_order": r["day_order"], "location": r["location"], "exercises": []})
         days[key]["exercises"].append(dict(r))
     data["days"] = sorted(days.values(), key=lambda x: x["day_order"])
     return data

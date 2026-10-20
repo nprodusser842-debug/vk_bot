@@ -14,7 +14,9 @@ exercises_db.py — База упражнений с требованиями к
                  при импорте функцией validate_library()).
 """
 
-from typing import Iterable, Optional
+from typing import Dict, Iterable, List, Optional
+
+from core import locations
 
 # Допустимые значения для joint_stress / injuries
 KNOWN_JOINTS = {"shoulders", "wrists", "elbows", "knees", "lower_back"}
@@ -751,3 +753,26 @@ def format_library_summary_for_prompt(
         if pattern in grouped:
             lines.append(f"• {title}: {'; '.join(grouped[pattern])}")
     return "\n".join(lines)
+
+def missing_equipment(ex: dict, available_equipment: Iterable[str]) -> List[str]:
+    """Чего из оборудования не хватает для упражнения в этом месте (пустой список — упражнение выполнимо)."""
+    return sorted(set(ex["equipment"]) - {"bodyweight"} - set(available_equipment))
+
+
+def format_library_summary_by_location(
+    location_equipment: Dict[str, Iterable[str]],
+    injuries: Optional[Iterable[str]] = None,
+    allow_axial: bool = True,
+    include_ids: bool = True,
+    exclude_ids: Optional[Iterable[str]] = None,
+) -> str:
+    """
+    Список упражнений для смешанной программы: отдельный раздел на каждое место тренировок (у каждого места свой
+    инвентарь). Модель берёт упражнения дня только из раздела места этого дня.
+    """
+    sections = []
+    for loc, equipment in location_equipment.items():
+        header = f"=== МЕСТО «{loc}» ({locations.label(loc, emoji=False)}) — только для дней, которые проходят {locations.place(loc)} ==="
+        body = format_library_summary_for_prompt(equipment, injuries, allow_axial, include_ids, exclude_ids)
+        sections.append(f"{header}\n{body}")
+    return "\n\n".join(sections)
