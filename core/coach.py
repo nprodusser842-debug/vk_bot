@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from core import balance, docs, exercises_db, llm, progress, technique, weights
+from core import balance, docs, exercises_db, llm, locations, progress, technique, weights
 from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message, format_weights_constraint
 from db import database as db
 
@@ -94,12 +94,18 @@ def program_intro(prog: Dict[str, Any]) -> List[Tuple[str, List[str]]]:
     return intro
 
 
+def day_title(day: Dict[str, Any], emoji: bool = True) -> str:
+    """Название дня; у смешанной программы с местом: «День 2 · 🌳 Улица» (в Word — без эмодзи)."""
+    place = locations.label(locations.day_location_of(day), emoji=emoji)
+    return f"{day['day_name']} · {place}" if place else day["day_name"]
+
+
 def program_document(prog: Dict[str, Any]) -> Dict[str, Any]:
     """Данные для Word-файла со всей программой (см. core.docs.build_docx)."""
     return {
         "filename": f"{docs.safe_filename(prog['title'], 'Программа')}.docx",
         "title": prog["title"],
-        "sections": [(d["day_name"], doc_rows(d["exercises"])) for d in prog["days"]],
+        "sections": [(day_title(d, emoji=False), doc_rows(d["exercises"])) for d in prog["days"]],
         "footer": DOC_FOOTER,
         "intro": program_intro(prog),
     }
@@ -121,7 +127,7 @@ def format_program_for_view(prog: Optional[Dict[str, Any]]) -> str:
         return NO_PROGRAM_TEXT
     lines = [f"📄 Программа: {prog['title']}"]
     for day in prog["days"]:
-        lines.append(f"\n— {day['day_name']} —")
+        lines.append(f"\n— {day_title(day)} —")
         for i, ex in enumerate(day["exercises"], start=1):
             lines.append(f"{i}. {fmt_exercise_line(ex)}")
     return "\n".join(lines)
@@ -130,7 +136,8 @@ def format_program_for_view(prog: Optional[Dict[str, Any]]) -> str:
 def _program_text_for_model(prog: Dict[str, Any], weights_override: Optional[Dict[int, float]] = None) -> str:
     lines = []
     for day in prog["days"]:
-        lines.append(f"{day['day_name']}:")
+        place = locations.label(locations.day_location_of(day), emoji=False)
+        lines.append(f"{day['day_name']}{f' (место: {place})' if place else ''}:")
         for ex in day["exercises"]:
             w = ex["target_weight"]
             if weights_override and ex["id"] in weights_override:
@@ -372,14 +379,14 @@ def _day_by_name(prog: Dict[str, Any], name: str) -> Dict[str, Any]:
 
 def _plan_text(title: str, day: Dict[str, Any], weights: Dict[int, float]) -> str:
     lines = [f"{i}. {fmt_exercise_line(ex, weights.get(ex['id']))}" for i, ex in enumerate(day["exercises"], start=1)]
-    return f"📋 {title} — {day['day_name']}:\n" + "\n".join(lines)
+    return f"📋 {title} — {day_title(day)}:\n" + "\n".join(lines)
 
 
 def _plan_document(title: str, day: Dict[str, Any], weights: Dict[int, float]) -> Dict[str, Any]:
     return {
         "filename": f"{docs.safe_filename(day['day_name'], 'plan')}.docx",
-        "title": f"{title} — {day['day_name']}",
-        "sections": [(day["day_name"], doc_rows(day["exercises"], weights))],
+        "title": f"{title} — {day_title(day, emoji=False)}",
+        "sections": [(day_title(day, emoji=False), doc_rows(day["exercises"], weights))],
         "footer": DOC_FOOTER,
         # если Word-файл не удастся отправить, план уйдёт текстом — иначе атлет останется без плана
         "fallback_text": _plan_text(title, day, weights),

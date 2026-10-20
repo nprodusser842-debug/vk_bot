@@ -11,7 +11,7 @@ from unittest import mock
 import test_bot  # noqa: F401  (подставляет заглушку vk_api и общий каркас тестов)
 from test_bot import ALL_EQUIPMENT, DbTestCase, _ex
 
-from core import generator, llm, locations, prompt
+from core import coach, generator, llm, locations, prompt, reminders
 from db import database as db
 
 UID = 90
@@ -157,6 +157,42 @@ class MixedGenerationTest(DbTestCase):
         with mock.patch.object(llm, "chat_json", return_value=answer):
             result = generator.adjust_program(UID, "больше плечам", MON.date())
         self.assertEqual([d["location"] for d in result["program"]["days"]], ["gym", "street", "gym"])
+
+
+class MixedDisplayTest(DbTestCase):
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(UID)
+        db.finish_onboarding(UID, mixed_profile(), ALL_EQUIPMENT)
+        prog = program()
+        for day, loc in zip(prog["days"], ["gym", "street", "gym"]):
+            day["location"] = loc
+        db.save_program(UID, prog["title"], "ai_generated", prog["days"], overview="x")
+        self.prog = db.get_active_program(UID)
+
+    def test_text_view_and_word_sections_show_place(self):
+        text = coach.format_program_for_view(self.prog)
+        self.assertIn("— День 1 · 🏋️ Зал —", text)
+        self.assertIn("— День 2 · 🌳 Улица —", text)
+        titles = [title for title, _ in coach.program_document(self.prog)["sections"]]
+        self.assertEqual(titles, ["День 1 · Зал", "День 2 · Улица", "День 3 · Зал"])
+
+    def test_next_workout_shows_place(self):
+        doc = coach.next_workout_document(UID, self.prog)
+        self.assertIn("День 1 · Зал", doc["title"])
+        self.assertIn("🏋️ Зал", doc["fallback_text"])
+
+    def test_reminders_name_the_place(self):
+        self.assertIn("День 1 · 🏋️ Зал", reminders.build_morning_text(UID, 0))
+        self.assertIn("День 1 · 🏋️ Зал", reminders.build_evening_text(UID, 2, "2026-10-13"))
+
+    def test_single_place_program_looks_as_before(self):
+        db.get_or_create_user(92)
+        db.finish_onboarding(92, {"goal": "hypertrophy", "age": 25, "height": 180, "weight": 80, "sex": "male"}, ALL_EQUIPMENT)
+        db.save_program(92, "Один зал", "custom", program()["days"])
+        text = coach.format_program_for_view(db.get_active_program(92))
+        self.assertIn("— День 2 —", text)
+        self.assertNotIn("Зал", text)
 
 
 class MixedPromptTest(unittest.TestCase):

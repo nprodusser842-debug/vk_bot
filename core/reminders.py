@@ -34,12 +34,17 @@ def _minutes_hint(user_id: int, weekday: int) -> str:
 
 
 def _expected_day_name(user_id: int) -> Optional[str]:
-    """Название ближайшего по циклу дня программы (None, если определить нельзя)."""
+    """
+    Ближайший по циклу день программы для напоминания (None, если определить нельзя). Для смешанной программы
+    к названию добавляется место дня: «День 2 · 🌳 Улица» — атлет сразу знает, куда идти и что брать.
+    """
     prog = db.get_active_program(user_id)
     if not prog:
         return None
     try:
-        return coach.expected_day_name(prog, db.get_last_log(user_id, program_id=prog["id"]))
+        name = coach.expected_day_name(prog, db.get_last_log(user_id, program_id=prog["id"]))
+        day = next((d for d in prog["days"] if d["day_name"] == name), None)
+        return coach.day_title(day) if day else name
     except Exception:
         return None
 
