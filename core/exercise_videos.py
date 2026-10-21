@@ -69,6 +69,8 @@ GIF_IDS = (
     "seated_dumbbell_press",
     "shoulder_press_machine",
     "skull_crushers_dumbbells",
+    "sumo_squat_barbell",
+    "sumo_squat_dumbbell",
     "t_bar_row_supported",
     "triceps_pushdown_cable",
     "triceps_pushdown_rope",
@@ -80,8 +82,13 @@ EXTRA_URLS: Dict[str, str] = {}
 # Упражнения без подходящей гифки (на гифке из подборки другое упражнение — ссылку не даём):
 #   pike_pushups — в подборке только отжимания в стойке на руках, это заметно сложнее пайк-отжиманий.
 
+# Близкие официальные названия тех же движений (поясняются в /technique под ссылкой)
+
+
 # Пояснения для случаев, когда на гифке показан близкий вариант (выводятся в /technique под ссылкой)
 VIDEO_NOTES: Dict[str, str] = {
+    "sumo_squat_barbell": "На гифке — присед сумо со штангой (широкая стойка), это то же упражнение.",
+    "sumo_squat_dumbbell": "На гифке — плие-присед с гантелью, это то же упражнение (сумо-присед с гантелью).",
     "romanian_deadlift_dumbbells": "На гифке румынская тяга со штангой — с гантелями техника та же.",
     "pushups_weighted": "На гифке обычные отжимания — отягощение кладут на верх спины, техника та же.",
     "lateral_raises_resistance_band": "На гифке махи с гантелями — с резиновой петлёй движение то же.",

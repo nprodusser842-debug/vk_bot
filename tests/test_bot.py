@@ -1283,7 +1283,7 @@ class TechniqueTest(DbTestCase):
     def test_gif_base_covers_exercises_and_notes_are_valid(self):
         from core import exercise_videos, technique
         # упражнения без гифки — список осознанный: новое упражнение в библиотеке заставит либо добавить гифку, либо дописать сюда
-        no_gif = {"pike_pushups", "sumo_squat_barbell", "sumo_squat_dumbbell"}
+        no_gif = {"pike_pushups"}
         self.assertEqual(set(exercises_db.EXERCISES_BY_ID) - set(exercise_videos.VIDEO_URLS), no_gif)
         self.assertLessEqual(set(exercise_videos.VIDEO_URLS), set(exercises_db.EXERCISES_BY_ID))
         self.assertEqual(exercise_videos.VIDEO_URLS["plank"], f"{exercise_videos.BASE_URL}/plank.gif")
