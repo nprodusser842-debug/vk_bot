@@ -439,7 +439,11 @@ def format_technique(lib: Dict[str, Any]) -> str:
     lines = [f"🎯 {lib['name']}", ""]
     lines += [f"• {cue}" for cue in CUES.get(lib["id"], [])]
     url = video_url(lib["id"])
-    lines += ["", f"▶️ Видео: {url}" if url else "▶️ Видео с техникой для этого упражнения пока нет — скоро добавим.", "", DISCLAIMER]
+    lines += ["", f"🎞 Как выполнять: {url}" if url else "🎞 Гифки с техникой для этого упражнения пока нет — скоро добавим."]
+    note = exercise_videos.VIDEO_NOTES.get(lib["id"])
+    if url and note:
+        lines.append(note)
+    lines += ["", DISCLAIMER]
     return "\n".join(lines)
 
 
