@@ -418,7 +418,7 @@ def next_workout_date(user_id: int, today: datetime.date, include_today: Optiona
     """
     days = set((db.get_user_profile(user_id) or {}).get("training_days") or [])
     if include_today is None:
-        include_today = today.weekday() in days and not db.has_submitted_on(user_id, today.isoformat())
+        include_today = today.weekday() in days and not _slot_closed(user_id, today)
     if not days:
         return today if include_today else today + datetime.timedelta(days=1)
     for offset in range(0 if include_today else 1, 8):
@@ -522,7 +522,141 @@ def _is_open_slot_today(user_id: int, now: datetime.datetime, report_date: Optio
     if report_date is None or report_date == today:
         return False   # отчёт за сегодняшнюю тренировку: следующая будет позже
     days = set((db.get_user_profile(user_id) or {}).get("training_days") or [])
-    return today.weekday() in days and not db.has_submitted_on(user_id, today.isoformat())
+    return today.weekday() in days and not _slot_closed(user_id, today)
+
+
+def _slot_closed(user_id: int, day: datetime.date) -> bool:
+    """По тренировке этого дня уже есть отчёт или записан пропуск."""
+    return db.has_submitted_on(user_id, day.isoformat()) or db.has_skipped_on(user_id, day.isoformat())
+
+
+# ======================================================================
+# Пропуск тренировки: пропущенный день считается пройденным, на ближайшую тренировку приходит следующий день программы
+# ======================================================================
+
+MISSED_LOOKBACK_DAYS = 3    # разбираем неотчитанные тренировки только за последние дни: старые уже не вернуть
+
+
+def _log_date(log_row: Optional[Dict[str, Any]]) -> Optional[datetime.date]:
+    try:
+        return datetime.date.fromisoformat(str((log_row or {}).get("workout_date") or "")[:10])
+    except ValueError:
+        return None
+
+
+def unresolved_slots(user_id: int, today: datetime.date, cycle_log: Optional[Dict[str, Any]]) -> List[datetime.date]:
+    """
+    Прошедшие (строго до today) тренировки по расписанию, по которым нет ни отчёта, ни пропуска, — только после
+    последнего отчёта/пропуска (раньше разбираться поздно: цикл уже ушёл вперёд). Без расписания — пусто.
+    """
+    days = set((db.get_user_profile(user_id) or {}).get("training_days") or [])
+    if not days:
+        return []
+    last = _log_date(cycle_log)
+    if last is None:   # отчётов ещё не было: считаем от дня после появления первой программы
+        try:
+            last = datetime.date.fromisoformat(db.first_program_date(user_id) or "")
+        except ValueError:
+            return []
+    day = max(last + datetime.timedelta(days=1), today - datetime.timedelta(days=MISSED_LOOKBACK_DAYS))
+    result = []
+    while day < today:
+        if day.weekday() in days and not _slot_closed(user_id, day):
+            result.append(day)
+        day += datetime.timedelta(days=1)
+    return result
+
+
+def _register_skips(
+    user_id: int, prog: Dict[str, Any], slots: List[datetime.date], cycle: Optional[Dict[str, Any]], today: datetime.date,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Записывает пропуски по слотам по порядку; возвращает названия пропущенных дней и состояние цикла после них."""
+    names = []
+    for slot in slots:
+        day_name = expected_day_name(prog, cycle)
+        db.add_skip(user_id, prog["id"], slot.isoformat(), day_name, today.isoformat())
+        cycle = {"day_name": day_name, "workout_date": slot.isoformat(), "skipped": True}
+        names.append(day_title(_day_by_name(prog, day_name), emoji=False))
+    return names, cycle
+
+
+def _skip_reply(
+    user_id: int, prog: Dict[str, Any], now: datetime.datetime, lead: str, skipped: List[str],
+    doc_out: Optional[List[Dict[str, Any]]],
+) -> str:
+    """
+    Ответ после пропуска: следующий день программы на ближайшую тренировку по расписанию с ТЕКУЩИМИ весами —
+    прогрессии после пропуска нет. План уходит Word-файлом (doc_out), а без него — текстом.
+    """
+    cycle = db.get_cycle_log(user_id, prog)
+    upcoming = _day_by_name(prog, expected_day_name(prog, cycle))
+    current = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
+    when = next_workout_date(user_id, now.date())   # сегодня — только если сегодняшняя тренировка ещё впереди
+    upcoming, current = variants.plan_view(prog, upcoming, current, when)
+    if len(skipped) == 1:
+        head = f"🔁 Тренировку «{skipped[0]}» засчитываю как пропущенную — программа идёт дальше."
+    elif skipped:
+        head = f"🔁 Тренировки {', '.join(f'«{n}»' for n in skipped)} засчитываю как пропущенные — программа идёт дальше."
+    else:
+        head = "🔁 Программа идёт дальше."
+    note = (f"{head} Следующая тренировка по расписанию — {format_slot(when)}: {day_title(upcoming, emoji=False)}. "
+            "Веса в плане прежние: после пропуска ничего не повышаю.")
+    message = f"{lead}\n\n{note}" if lead else note
+    if doc_out is not None:
+        doc_out.append(_plan_document("План на следующую тренировку", upcoming, current))
+        return f"{message}\n\n{PLAN_IN_FILE_HINT}"
+    return f"{message}\n\n{_plan_text('План на следующую тренировку', upcoming, current)}"
+
+
+def explicit_skip(
+    user_id: int, prog: Dict[str, Any], message: str, now: datetime.datetime, doc_out: Optional[List[Dict[str, Any]]],
+) -> str:
+    """
+    Атлет сам написал, что пропустил тренировку. Пропущенной считается неотчитанная тренировка, о которой бот ещё
+    не знает: прошедшая (если их несколько — все), иначе сегодняшняя (в тренировочный день). Если пропускать нечего
+    (всё уже учтено), пропуск не записывается, но план на ближайшую тренировку всё равно приходит.
+    """
+    today = now.date()
+    slots = unresolved_slots(user_id, today, db.get_cycle_log(user_id, prog))
+    if not slots:
+        days = set((db.get_user_profile(user_id) or {}).get("training_days") or [])
+        if (not days or today.weekday() in days) and not _slot_closed(user_id, today) \
+                and not db.has_skip_recorded_on(user_id, today.isoformat()):
+            slots = [today]
+    names, _ = _register_skips(user_id, prog, slots, db.get_cycle_log(user_id, prog), today)
+    return _skip_reply(user_id, prog, now, message, names, doc_out)
+
+
+def missed_check_text(user_id: int, now: datetime.datetime) -> Optional[str]:
+    """Утренний вопрос, если вчера была тренировка по расписанию, а отчёта нет (вдруг просто не скинул). None — спрашивать не о чем."""
+    prog = db.get_active_program(user_id)
+    if not prog:
+        return None
+    today = now.date()
+    cycle = db.get_cycle_log(user_id, prog)
+    slots = unresolved_slots(user_id, today, cycle)
+    yesterday = today - datetime.timedelta(days=1)
+    if yesterday not in slots:
+        return None
+    what = f" ({day_title(_day_by_name(prog, expected_day_name(prog, cycle)), emoji=False)})" if len(slots) == 1 else ""
+    return (f"❓ Вчера ({format_slot(yesterday)}) по расписанию была тренировка{what}, а отчёта нет. "
+            "Если ты тренировался — пришли отчёт, вдруг просто забыл его скинуть. Если пропустил — так и напиши. "
+            "Если до вечера ответа не будет, посчитаю тренировку пропущенной и пришлю план на следующую.")
+
+
+def auto_skip_unreported(user_id: int, now: datetime.datetime, doc_out: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """Конец дня: прошедшие тренировки без отчёта и без ответа считаются пропущенными; возвращает текст с планом или None."""
+    prog = db.get_active_program(user_id)
+    if not prog:
+        return None
+    today = now.date()
+    cycle = db.get_cycle_log(user_id, prog)
+    slots = unresolved_slots(user_id, today, cycle)
+    if not slots:
+        return None
+    names, _ = _register_skips(user_id, prog, slots, cycle, today)
+    when = ", ".join(format_slot(d) for d in slots)
+    return _skip_reply(user_id, prog, now, f"📭 За {when} отчёта так и нет — считаю тренировку пропущенной. Бывает, главное вернуться в режим.", names, doc_out)
 
 
 def process_workout_report(
@@ -619,16 +753,9 @@ def process_workout_report(
     if status in ("incomplete", "need_day"):
         return message or "Уточни, пожалуйста, за какой день отчёт и по каким упражнениям."
     if status == "skipped":
-        # Пропуск тренировки: ничего не записываем, цикл дней не сдвигается, веса прежние
-        current = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
-        upcoming = _day_by_name(prog, expected)
-        upcoming, current = variants.plan_view(
-            prog, upcoming, current, next_workout_date(user_id, now.date(), include_today=_is_open_slot_today(user_id, now, report_date)))
-        message = message or "Принято, пропуск без упрёков. Главное — вернуться в режим."
-        if doc_out is not None:
-            doc_out.append(_plan_document("Ближайшая тренировка", upcoming, current))
-            return f"{message}\n\n{PLAN_IN_FILE_HINT}"
-        return f"{message}\n\n{_plan_text('Ближайшая тренировка', upcoming, current)}"
+        # Пропуск: тренировка записывается как пропущенная (цикл идёт дальше), отчёт и веса не трогаем,
+        # план на ближайшую тренировку по расписанию приходит сразу
+        return explicit_skip(user_id, prog, message or "Принято, пропуск без упрёков. Главное — вернуться в режим.", now, doc_out)
     if status != "ok":
         log.error("Неожиданный status от модели: %r", status)
         return LLM_FAIL_TEXT

@@ -463,3 +463,44 @@ def handle_pending(user_id: int, text: str, user: Dict[str, Any], now: datetime.
         return _handle_report_day_state(user_id, text, user, now, send, send_file)
     db.set_fsm(user_id, "ACTIVE", {})
     return False
+
+
+# ======================================================================
+# Тренировка без отчёта: утром спрашиваем, где отчёт, к вечеру считаем пропуском и присылаем план на следующую
+# ======================================================================
+
+def send_missed_checks(now: datetime.datetime, send) -> int:
+    """Утром: если вчера была тренировка по расписанию, а отчёта нет, спрашивает, где отчёт. send(user_id, text)."""
+    today, sent = now.date().isoformat(), 0
+    for user_id in db.get_reminder_users():
+        try:
+            text = coach.missed_check_text(user_id, now)
+            if text and db.claim_reminder(user_id, today, "missed_check"):
+                send(user_id, text)
+                sent += 1
+        except Exception:
+            log.exception("Не удалось спросить про отчёт у пользователя %s", user_id)
+    return sent
+
+
+def resolve_missed_workouts(now: datetime.datetime, send, send_file) -> int:
+    """
+    Вечером: тренировки без отчёта и без ответа считаются пропущенными, атлету уходит план на следующую.
+    send(user_id, text), send_file(user_id, filename, data). Вызывать до вечерних напоминаний: они берут день из цикла.
+    """
+    router, sent = _router(), 0
+    for user_id in db.get_reminder_users():
+        try:
+            docs_out: list = []
+            text = coach.auto_skip_unreported(user_id, now, docs_out)
+            if not text:
+                continue
+            send(user_id, router.clean_markdown(text))
+            for doc in docs_out:
+                router._deliver_doc(
+                    doc, lambda filename, data, uid=user_id: send_file(uid, filename, data),
+                    lambda msg, uid=user_id: send(uid, msg))
+            sent += 1
+        except Exception:
+            log.exception("Не удалось разобрать пропущенную тренировку пользователя %s", user_id)
+    return sent

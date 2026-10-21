@@ -42,7 +42,8 @@ def _expected_day_name(user_id: int) -> Optional[str]:
     if not prog:
         return None
     try:
-        name = coach.expected_day_name(prog, db.get_last_log(user_id, program_id=prog["id"]))
+        # цикл от последнего отчёта или пропуска (как в /next_workout), у новой версии программы — от предшественницы
+        name = coach.expected_day_name(prog, db.get_cycle_log(user_id, prog))
         day = next((d for d in prog["days"] if d["day_name"] == name), None)
         return coach.day_title(day) if day else name
     except Exception:
@@ -62,8 +63,15 @@ def build_evening_text(user_id: int, tomorrow_weekday: int, today: str) -> str:
     )
 
 
-def build_morning_text(user_id: int, weekday: int) -> str:
-    day = _expected_day_name(user_id)
+def _has_unresolved_slot(user_id: int, today: datetime.date) -> bool:
+    """Есть прошедшая тренировка без отчёта и без пропуска: какой день сегодня, пока непонятно."""
+    prog = db.get_active_program(user_id)
+    return bool(prog and coach.unresolved_slots(user_id, today, db.get_cycle_log(user_id, prog)))
+
+
+def build_morning_text(user_id: int, weekday: int, today: Optional[datetime.date] = None) -> str:
+    # вчерашняя тренировка ещё не разобрана (отчёт или пропуск) — день не называем, чтобы не гадать
+    day = None if today and _has_unresolved_slot(user_id, today) else _expected_day_name(user_id)
     day_part = f": {day}" if day else ""
     return (
         f"☀️ Сегодня тренировка{day_part}{_minutes_hint(user_id, weekday)}. "
@@ -100,4 +108,5 @@ def send_evening_reminders(now: datetime.datetime, send: Send) -> int:
 def send_morning_reminders(now: datetime.datetime, send: Send) -> int:
     """Вызывать утром: предупреждает о тренировке СЕГОДНЯ."""
     weekday = now.weekday()
-    return _send_for_weekday("morning", weekday, now.date().isoformat(), lambda uid: build_morning_text(uid, weekday), send)
+    return _send_for_weekday(
+        "morning", weekday, now.date().isoformat(), lambda uid: build_morning_text(uid, weekday, now.date()), send)

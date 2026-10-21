@@ -301,12 +301,12 @@ class CoachTest(DbTestCase):
         self.assertEqual(reply, "За какой день?")
         self.assertFalse(db.has_submitted_on(1, "2026-10-12"))
 
-    def test_skipped_does_not_log_or_shift_cycle(self):
+    def test_skipped_is_not_logged_but_moves_the_cycle_on(self):
         self.make_user_with_program()
         reply, _ = self.report("заболел, пропустил", {"status": "skipped", "message": "Выздоравливай!", "updates": []})
         self.assertIn("Выздоравливай", reply)
-        self.assertIn("Ближайшая тренировка — День 1", reply)
-        self.assertIsNone(db.get_last_log(1))
+        self.assertIn("План на следующую тренировку — День 2", reply)   # пропущенный День 1 пройден, дальше День 2
+        self.assertIsNone(db.get_last_log(1))                           # отчёта нет, веса не трогались
 
     def test_llm_failure_and_bad_status(self):
         self.make_user_with_program()

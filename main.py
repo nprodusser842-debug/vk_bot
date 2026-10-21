@@ -261,10 +261,15 @@ class Bot:
     def _reminder_tick(self, now: datetime.datetime, sent_hours_today: set) -> None:
         """Одна проверка по расписанию рассылок: вечернее и утреннее напоминания, предложение обновить программу."""
         if now.hour == reminders.EVENING_HOUR and "evening" not in sent_hours_today:
+            # сначала разбираем тренировки без отчёта: вечернее напоминание берёт день из цикла, который они двигают
+            count = lifecycle.resolve_missed_workouts(now, self.send, self.send_document)
+            log.info("Пропущенные тренировки засчитаны: %d", count)
             count = reminders.send_evening_reminders(now, self.send)
             log.info("Вечерние напоминания отправлены: %d", count)
             sent_hours_today.add("evening")
         if now.hour == reminders.MORNING_HOUR and "morning" not in sent_hours_today:
+            count = lifecycle.send_missed_checks(now, self.send)
+            log.info("Вопросы про отчёт отправлены: %d", count)
             count = reminders.send_morning_reminders(now, self.send)
             log.info("Утренние напоминания отправлены: %d", count)
             sent_hours_today.add("morning")

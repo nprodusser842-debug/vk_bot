@@ -200,6 +200,20 @@ def init_db():
         );
         """)
 
+        # 7a. Пропущенные тренировки: пропущенный день программы считается пройденным (цикл идёт дальше), отчёта нет
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS skipped_workouts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            program_id INTEGER,
+            slot_date TEXT NOT NULL,               -- YYYY-MM-DD: тренировка по расписанию, которую пропустили
+            day_name TEXT,                         -- какой день программы был пропущен
+            recorded_on TEXT,                      -- YYYY-MM-DD: когда бот узнал о пропуске (дата в часовом поясе бота)
+            UNIQUE(user_id, slot_date),
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+
         # 8. Упражнения, которые атлет не может или не хочет делать (травма, нет оборудования) — действуют при любой пересборке
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS exclusions (
@@ -980,17 +994,80 @@ def has_submitted_on(user_id: int, date_str: str) -> bool:
 
 def get_cycle_log(user_id: int, prog: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
-    Последний отчёт, от которого считается следующий день цикла: по этой программе, а у новой версии программы
-    без отчётов — по её предшественнице (цикл тренировок не должен сбрасываться на «День 1» при каждой пересборке).
+    Последний отчёт ИЛИ пропуск, от которого считается следующий день цикла: по этой программе, а у новой версии
+    программы без отчётов — по её предшественнице (цикл тренировок не должен сбрасываться на «День 1» при каждой
+    пересборке). Пропуск возвращается в том же виде, что и отчёт (day_name, workout_date), с пометкой skipped=True;
+    он важнее отчёта, только если тренировка по расписанию была позже последнего отчёта.
     """
     log_row = get_last_log(user_id, program_id=prog["id"])
-    parent_id, hops = prog.get("parent_program_id"), 0
-    while log_row is None and parent_id and hops < 5:
-        log_row = get_last_log(user_id, program_id=parent_id)
+    chain, parent_id, hops = [prog["id"]], prog.get("parent_program_id"), 0
+    while parent_id and hops < 5:
+        chain.append(parent_id)
+        if log_row is None:
+            log_row = get_last_log(user_id, program_id=parent_id)
         with get_connection() as conn:
             parent = conn.execute("SELECT parent_program_id FROM programs WHERE id = ?", (parent_id,)).fetchone()
         parent_id, hops = (parent["parent_program_id"] if parent else None), hops + 1
+    skip = get_last_skip(user_id, chain)
+    if skip and (log_row is None or skip["slot_date"] > str(log_row["workout_date"])):
+        return {"day_name": skip["day_name"], "workout_date": skip["slot_date"], "program_id": skip["program_id"],
+                "skipped": True}
     return log_row
+
+
+# ==================== ПРОПУЩЕННЫЕ ТРЕНИРОВКИ ====================
+
+def add_skip(user_id: int, program_id: Optional[int], slot_date: str, day_name: str, recorded_on: str) -> bool:
+    """Записывает пропуск тренировки по расписанию (slot_date). False — этот слот уже записан или по нему есть отчёт."""
+    with get_connection(immediate=True) as conn:
+        if conn.execute(
+            "SELECT 1 FROM workout_logs WHERE user_id = ? AND workout_date = ? LIMIT 1", (user_id, slot_date)
+        ).fetchone():
+            return False
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO skipped_workouts (user_id, program_id, slot_date, day_name, recorded_on) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (user_id, program_id, slot_date, day_name, recorded_on),
+        )
+        return cur.rowcount > 0
+
+
+def has_skipped_on(user_id: int, date_str: str) -> bool:
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT 1 FROM skipped_workouts WHERE user_id = ? AND slot_date = ? LIMIT 1", (user_id, date_str)
+        ).fetchone() is not None
+
+
+def has_skip_recorded_on(user_id: int, date_str: str) -> bool:
+    """Узнавал ли бот о пропуске в этот день (дата записи, а не дата тренировки)."""
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT 1 FROM skipped_workouts WHERE user_id = ? AND recorded_on = ? LIMIT 1", (user_id, date_str)
+        ).fetchone() is not None
+
+
+def get_last_skip(user_id: int, program_ids: List[int]) -> Optional[Dict[str, Any]]:
+    """Самый поздний пропуск (по дате тренировки) среди программ из program_ids."""
+    if not program_ids:
+        return None
+    marks = ",".join("?" for _ in program_ids)
+    with get_connection() as conn:
+        row = conn.execute(
+            f"SELECT * FROM skipped_workouts WHERE user_id = ? AND program_id IN ({marks}) "
+            "ORDER BY slot_date DESC, id DESC LIMIT 1", [user_id, *program_ids],
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_reminder_users() -> List[int]:
+    """Активные атлеты с включёнными напоминаниями (любой день недели)."""
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT u.user_id AS user_id FROM users u JOIN profiles p ON p.user_id = u.user_id
+            WHERE u.fsm_state = 'ACTIVE' AND u.is_active = 1 AND COALESCE(p.reminders_enabled, 1) = 1
+        """).fetchall()
+    return [r["user_id"] for r in rows]
 
 
 def _log_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -1055,6 +1132,7 @@ def apply_report(
                 "SELECT 1 FROM workout_logs WHERE user_id = ? AND workout_date = ? LIMIT 1", (user_id, date_str)
             ).fetchone():
                 return False  # за эту дату (в том числе «задним числом») отчёт уже есть
+            conn.execute("DELETE FROM skipped_workouts WHERE user_id = ? AND slot_date = ?", (user_id, date_str))
             # отчёт за прошедшую тренировку не должен «откатывать» дату последнего отчёта назад
             conn.execute(
                 "UPDATE users SET last_submission_date = ? WHERE user_id = ? "
