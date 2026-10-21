@@ -6,7 +6,7 @@
 """
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from core import balance, exercise_videos, exercises_db
 
@@ -435,69 +435,41 @@ def find_exercises(query: str, prog: Optional[Dict[str, Any]] = None) -> List[Di
     return _matches(query, exercises_db.EXERCISE_LIBRARY)
 
 
-# Вложение к сообщению VK: прикладная гифка вместо голой ссылки в тексте
-# (VK проигрывает документы с расширением .gif прямо в переписке, поэтому ссылку в текст не включаем).
-class GifAttachment:
-    __slots__ = ("url", "filename")
-
-    def __init__(self, url: str, filename: str):
-        self.url = url
-        self.filename = filename
-
-
-def _gif_attachment(lib: Dict[str, Any]) -> Optional[GifAttachment]:
-    url = video_url(lib["id"])
-    if url and url.lower().endswith(".gif"):
-        return GifAttachment(url, f"{lib['id']}.gif")
-    return None
-
-
-def format_technique(lib: Dict[str, Any]) -> Tuple[str, Optional[GifAttachment]]:
-    """Текст с подсказками по технике и (если есть) гифка для отдельного вложения — без голой ссылки в тексте."""
+def format_technique(lib: Dict[str, Any]) -> str:
     lines = [f"🎯 {lib['name']}", ""]
     lines += [f"• {cue}" for cue in CUES.get(lib["id"], [])]
-    gif = _gif_attachment(lib)
     url = video_url(lib["id"])
-    if gif:
-        lines += ["", "🎞 Как выполнять — гифка следующим сообщением."]
-    elif url:
-        # не .gif (например, ссылка на YouTube в EXTRA_URLS) — вложением не прикладываем, оставляем ссылкой
-        lines += ["", f"🎞 Как выполнять: {url}"]
-    else:
-        lines += ["", "🎞 Гифки с техникой для этого упражнения пока нет — скоро добавим."]
+    lines += ["", f"🎞 Как выполнять: {url}" if url else "🎞 Гифки с техникой для этого упражнения пока нет — скоро добавим."]
     note = exercise_videos.VIDEO_NOTES.get(lib["id"])
     if url and note:
         lines.append(note)
     lines += ["", DISCLAIMER]
-    return "\n".join(lines), gif
+    return "\n".join(lines)
 
 
-def technique_reply(arg: str, prog: Optional[Dict[str, Any]]) -> Tuple[str, Optional[GifAttachment]]:
-    """
-    Ответ на /technique: без аргумента — список упражнений программы, с номером или названием — техника.
-    Возвращает (текст, гифка|None). Гифку, если она есть, нужно отправить отдельным вложением — см. core.technique.GifAttachment.
-    """
+def technique_reply(arg: str, prog: Optional[Dict[str, Any]]) -> str:
+    """Ответ на /technique: без аргумента — список упражнений программы, с номером или названием — техника."""
     arg = (arg or "").strip()
     listing = program_exercises(prog)
     if not arg:
         if not listing:
-            return "Напиши /technique и название упражнения, например «/technique румынская тяга».", None
+            return "Напиши /technique и название упражнения, например «/technique румынская тяга»."
         lines = [f"{i}. {lib['name']}" for i, lib in enumerate(listing, start=1)]
         return ("Техника упражнений из твоей программы:\n" + "\n".join(lines) +
-                "\n\nНапиши /technique и номер или название, например «/technique 2» или «/technique румынская тяга».", None)
+                "\n\nНапиши /technique и номер или название, например «/technique 2» или «/technique румынская тяга».")
     if arg.isdigit():
         n = int(arg)
         if 1 <= n <= len(listing):
             return format_technique(listing[n - 1])
-        return "Нет упражнения с таким номером. Список — по команде /technique.", None
+        return "Нет упражнения с таким номером. Список — по команде /technique."
     found = find_exercises(arg, prog)
     if not found:
-        return "Не нашёл такое упражнение. Посмотри список своей программы командой /technique или уточни название.", None
+        return "Не нашёл такое упражнение. Посмотри список своей программы командой /technique или уточни название."
     if len(found) > 1:
         # если запрос точнее подходит одному упражнению программы, показываем его, иначе просим уточнить
         in_program = [lib for lib in found if lib in listing]
         if len(in_program) == 1:
             return format_technique(in_program[0])
         options = "\n".join(f"• {lib['name']}" for lib in found[:6])
-        return f"Подходит несколько упражнений, уточни:\n{options}", None
+        return f"Подходит несколько упражнений, уточни:\n{options}"
     return format_technique(found[0])
