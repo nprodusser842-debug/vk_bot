@@ -117,6 +117,8 @@ class Bot:
         self._docs_denied = False
         self._legacy_longpoll = False  # True — слушаем через пользовательский Long Poll (запасной режим)
         self._stop_event = threading.Event()
+        self._gif_cache_lock = threading.Lock()
+        self._gif_attachment_cache = {}  # url -> "doc{owner}_{id}", чтобы не перезаливать одну и ту же гифку заново
 
     # ---------- отправка ----------
 
@@ -183,6 +185,50 @@ class Bot:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def send_gif(self, user_id: int, url: str, filename: str) -> None:
+        """
+        Прикладывает гифку с техникой отдельным вложением (вместо голой ссылки в тексте) — VK проигрывает
+        такие документы прямо в переписке. Если вложение по какой-то причине не получилось отправить
+        (нет права «Документы», сеть недоступна и т. п.), атлет всё равно получает ссылку текстом.
+        """
+        if self._docs_denied:
+            self.send(user_id, f"🎞 {url}")
+            return
+        with self._gif_cache_lock:
+            cached = self._gif_attachment_cache.get(url)
+        if cached and self._send_one(user_id, {
+            "user_id": user_id, "random_id": get_random_id(), "message": "", "attachment": cached,
+        }):
+            return
+        tmp_dir = tempfile.mkdtemp(prefix="vkbot_gif_")
+        try:
+            path = os.path.join(tmp_dir, "technique.gif")
+            resp = requests.get(url, timeout=20)
+            resp.raise_for_status()
+            with open(path, "wb") as f:
+                f.write(resp.content)
+            attachment = self._upload_document(user_id, path, filename)
+            with self._gif_cache_lock:
+                self._gif_attachment_cache[url] = attachment
+            self._send_one(user_id, {
+                "user_id": user_id, "random_id": get_random_id(), "message": "", "attachment": attachment,
+            })
+        except vk_api.exceptions.ApiError as exc:
+            code = getattr(exc, "code", None)
+            if code == 15:
+                self._docs_denied = True
+                log.error(
+                    "VK отклонил загрузку документа (код 15): у ключа сообщества нет права «Документы». "
+                    "Гифки с техникой будут приходить только ссылкой, пока ключ не пересоздадут с этим правом.")
+            else:
+                log.error("VK не принял гифку для %s (код %s): %s", user_id, code, exc)
+            self.send(user_id, f"🎞 {url}")
+        except Exception:
+            log.exception("Не удалось отправить гифку пользователю %s", user_id)
+            self.send(user_id, f"🎞 {url}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def _upload_document(self, user_id: int, path: str, filename: str) -> str:
         """Загрузка файла в VK с повтором при сетевых сбоях. Ошибки VK API (в том числе 15) пробрасываются сразу."""
         last_exc = None
@@ -218,6 +264,7 @@ class Bot:
                     user_id, text, datetime.datetime.now(TZ),
                     lambda msg, keyboard=None: self.send(user_id, msg, keyboard),
                     lambda filename, data: self.send_document(user_id, filename, data),
+                    lambda url, filename: self.send_gif(user_id, url, filename),
                 )
             except Exception:
                 log.exception("Ошибка при обработке сообщения пользователя %s", user_id)

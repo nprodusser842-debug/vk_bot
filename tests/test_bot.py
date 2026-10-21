@@ -838,6 +838,62 @@ class DocsTest(DbTestCase):
         self.assertFalse(bot._docs_denied)
         self.assertIn("Word-файл", sent[0]["message"])
 
+    def _bot_for_gif(self):
+        import main, threading
+        bot = main.Bot.__new__(main.Bot)
+        bot._send_lock, bot._gif_cache_lock = threading.Lock(), threading.Lock()
+        bot._gif_attachment_cache, bot._docs_denied = {}, False
+        sent = []
+        class Messages:
+            def send(self, **kw):
+                sent.append(kw)
+        bot.vk = types.SimpleNamespace(messages=Messages())
+        return bot, sent
+
+    def test_send_gif_downloads_and_attaches_without_bare_link_in_message(self):
+        import main
+        bot, sent = self._bot_for_gif()
+        calls = {}
+        class Upload:
+            def document_message(self, path, title=None, peer_id=None):
+                with open(path, "rb") as f:
+                    calls["upload"] = (f.read(), title, peer_id)
+                return {"type": "doc", "doc": {"owner_id": -5, "id": 1, "access_key": "k"}}
+        bot.upload = Upload()
+        with mock.patch.object(main.requests, "get", return_value=types.SimpleNamespace(
+                content=b"GIF89a...", raise_for_status=lambda: None)) as get:
+            bot.send_gif(42, "https://example.com/plank.gif", "plank.gif")
+        get.assert_called_once_with("https://example.com/plank.gif", timeout=20)
+        self.assertEqual(calls["upload"], (b"GIF89a...", "plank.gif", 42))
+        self.assertEqual(sent[0]["attachment"], "doc-5_1_k")
+        self.assertEqual(sent[0]["message"], "")  # ссылки в тексте нет — она ушла вложением
+
+    def test_send_gif_reuses_cached_attachment_without_redownloading(self):
+        import main
+        bot, sent = self._bot_for_gif()
+        bot._gif_attachment_cache["https://example.com/plank.gif"] = "doc-5_1_k"
+        with mock.patch.object(main.requests, "get") as get:
+            bot.send_gif(42, "https://example.com/plank.gif", "plank.gif")
+        get.assert_not_called()
+        self.assertEqual(sent[0]["attachment"], "doc-5_1_k")
+
+    def test_send_gif_falls_back_to_link_when_documents_denied(self):
+        import main, vk_api
+        bot, sent = self._bot_for_gif()
+        err = vk_api.exceptions.ApiError(None, "docs.getMessagesUploadServer", {}, {}, {"error_code": 15, "error_msg": "Access denied"})
+        class Upload:
+            def document_message(self, path, title=None, peer_id=None):
+                raise err
+        bot.upload = Upload()
+        with mock.patch.object(main.requests, "get", return_value=types.SimpleNamespace(
+                content=b"x", raise_for_status=lambda: None)):
+            bot.send_gif(42, "https://example.com/plank.gif", "plank.gif")
+        self.assertTrue(bot._docs_denied)
+        self.assertIn("https://example.com/plank.gif", sent[0]["message"])
+        sent.clear()
+        bot.send_gif(42, "https://example.com/other.gif", "other.gif")  # повторно к VK не ходим
+        self.assertIn("https://example.com/other.gif", sent[0]["message"])
+
 
 # ======================================================================
 # Правки: приоритеты мышц, баланс, обзор, «Правка:», план только в файле
@@ -1288,10 +1344,10 @@ class TechniqueTest(DbTestCase):
         self.assertLessEqual(set(exercise_videos.VIDEO_URLS), set(exercises_db.EXERCISES_BY_ID))
         self.assertEqual(exercise_videos.VIDEO_URLS["plank"], f"{exercise_videos.BASE_URL}/plank.gif")
         self.assertLessEqual(set(exercise_videos.VIDEO_NOTES), set(exercise_videos.VIDEO_URLS))
-        reply = technique.technique_reply("румынская тяга с гантелями", None)
-        self.assertIn("romanian_deadlift_dumbbells.gif", reply)
-        self.assertIn("со штангой", reply)  # пояснение, что на гифке близкий вариант
-        self.assertIn("пока нет", technique.technique_reply("пайк", None))
+        text, gif = technique.technique_reply("румынская тяга с гантелями", None)
+        self.assertEqual(gif.filename, "romanian_deadlift_dumbbells.gif")
+        self.assertIn("со штангой", text)  # пояснение, что на гифке близкий вариант
+        self.assertIn("пока нет", technique.technique_reply("пайк", None)[0])
 
     def test_search_by_name_alias_and_number(self):
         from core import technique
@@ -1300,29 +1356,47 @@ class TechniqueTest(DbTestCase):
         self.assertEqual(technique.find_exercises("румынка", prog)[0]["id"], "romanian_deadlift_barbell")
         self.assertEqual(technique.find_exercises("face pull")[0]["id"], "face_pull_cable")
         self.assertEqual(technique.find_exercises("абракадабра"), [])
-        self.assertIn("Face pull", technique.technique_reply("2", prog))
-        self.assertIn("1. Румынская тяга", technique.technique_reply("", prog))
-        self.assertIn("Нет упражнения", technique.technique_reply("9", prog))
+        self.assertIn("Face pull", technique.technique_reply("2", prog)[0])
+        self.assertIn("1. Румынская тяга", technique.technique_reply("", prog)[0])
+        self.assertIn("Нет упражнения", technique.technique_reply("9", prog)[0])
         # неоднозначный запрос — просим уточнить
-        self.assertIn("уточни", technique.technique_reply("сгибание рук", None))
+        self.assertIn("уточни", technique.technique_reply("сгибание рук", None)[0])
 
-    def test_reply_has_video_link_only_when_present(self):
+    def test_reply_has_no_gif_when_not_present_and_non_gif_link_stays_as_text(self):
         from core import exercise_videos, technique
         with mock.patch.object(exercise_videos, "VIDEO_URLS", {}):
-            self.assertIn("пока нет", technique.technique_reply("планка", None))
+            text, gif = technique.technique_reply("планка", None)
+            self.assertIn("пока нет", text)
+            self.assertIsNone(gif)
+        # не .gif (например, ссылка на YouTube) — вложением не прикладываем, остаётся голой ссылкой в тексте
         with mock.patch.object(exercise_videos, "VIDEO_URLS", {"plank": "https://youtu.be/abc"}):
-            self.assertIn("https://youtu.be/abc", technique.technique_reply("планка", None))
+            text, gif = technique.technique_reply("планка", None)
+            self.assertIsNone(gif)
+            self.assertIn("https://youtu.be/abc", text)
             line = coach.fmt_exercise_line(_ex("plank"))
             self.assertIn("https://youtu.be/abc", line)
 
-    def test_technique_command(self):
+    def test_technique_command_sends_text_then_gif_attachment_separately(self):
         self.make_user_with_program(90)
-        texts = []
-        router.handle_message(90, "/technique", NOW, lambda t, k=None: texts.append(t))
-        router.handle_message(90, "/technique жим лёжа", NOW, lambda t, k=None: texts.append(t))
-        router.handle_message(90, "/help", NOW, lambda t, k=None: texts.append(t))
+        texts, gifs = [], []
+        router.handle_message(90, "/technique", NOW, lambda t, k=None: texts.append(t),
+                               send_gif=lambda url, filename: gifs.append((url, filename)))
+        router.handle_message(90, "/technique жим лёжа", NOW, lambda t, k=None: texts.append(t),
+                               send_gif=lambda url, filename: gifs.append((url, filename)))
+        router.handle_message(90, "/help", NOW, lambda t, k=None: texts.append(t),
+                               send_gif=lambda url, filename: gifs.append((url, filename)))
         self.assertIn("🎯", texts[1])
+        self.assertNotIn("http", texts[1])  # ссылка не в тексте — ушла отдельным вложением
         self.assertIn("/technique", texts[2])
+        self.assertEqual(gifs, [("https://cdn.jsdelivr.net/gh/nprodusser842-debug/vk_bot_gifs@main/gifs/bench_press_barbell.gif",
+                                  "bench_press_barbell.gif")])
+
+    def test_technique_without_send_gif_falls_back_to_link_in_text(self):
+        """Старые вызовы без send_gif (например, не обновлённый код) не должны терять ссылку."""
+        self.make_user_with_program(91)
+        texts = []
+        router.handle_message(91, "/technique жим лёжа", NOW, lambda t, k=None: texts.append(t))
+        self.assertIn("🎞 https://", texts[0])
 
     def test_word_name_becomes_hyperlink_when_video_exists(self):
         import io

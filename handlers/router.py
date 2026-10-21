@@ -21,6 +21,7 @@ log = logging.getLogger("trainer-bot.router")
 
 Send = Callable[..., None]  # send(text, keyboard=None)
 SendFile = Optional[Callable[[str, bytes], None]]  # send_file(имя_файла, содержимое .docx)
+SendGif = Optional[Callable[[str, str], None]]  # send_gif(ссылка на гифку, имя файла)
 
 MAX_LLM_CALLS_PER_DAY = int(os.getenv("MAX_LLM_CALLS_PER_DAY", "40"))  # защита от лишних трат на DeepSeek
 RATE_LIMIT_MESSAGES = 10   # не больше стольких сообщений ...
@@ -306,7 +307,19 @@ def _onboarding(user_id: int, text: str, user: dict, now: datetime.datetime, sen
         send(response, keyboard)
 
 
-def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
+def _technique(user_id: int, arg: str, send: Send, send_gif: SendGif) -> None:
+    text, gif = technique.technique_reply(arg, db.get_active_program(user_id))
+    if gif and send_gif:
+        send(text)
+        send_gif(gif.url, gif.filename)
+    elif gif:
+        # нет возможности прислать вложение (не подключено в этой сессии/тесте) — не теряем ссылку, пишем в тексте
+        send(f"{text}\n\n🎞 {gif.url}")
+    else:
+        send(text)
+
+
+def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None, send_gif: SendGif = None) -> None:
     low = text.lower().split()
     cmd = low[0] if low else ""
     confirmed = len(low) > 1 and low[1] in ("да", "yes")
@@ -337,7 +350,7 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
         else:
             _generate_program(user_id, now, send, send_file)
     elif cmd == "/technique":
-        send(technique.technique_reply(text[len("/technique"):].strip(), db.get_active_program(user_id)))
+        _technique(user_id, text[len("/technique"):].strip(), send, send_gif)
     elif cmd == "/adjust":
         _adjust_program(user_id, text[len("/adjust"):].strip(), now, send, send_file)
     elif cmd == "/update":
@@ -371,8 +384,13 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
         send(HELP_TEXT)
 
 
-def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
-    """Обрабатывает одно входящее сообщение. now — время в часовом поясе бота; send_file — отправка Word-файла."""
+def handle_message(
+    user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None, send_gif: SendGif = None
+) -> None:
+    """
+    Обрабатывает одно входящее сообщение. now — время в часовом поясе бота; send_file — отправка Word-файла;
+    send_gif — отправка гифки с техникой отдельным вложением (команда /technique).
+    """
     text = (text or "").strip()
     low = text.lower()
 
@@ -402,7 +420,7 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
 
     # 2. Команды
     if text.startswith("/"):
-        _command(user_id, text, now, send, send_file)
+        _command(user_id, text, now, send, send_file, send_gif)
         return
 
     # 2b. Смена условий: «Условия: ...» (работает и без программы — профиль всё равно обновится)
