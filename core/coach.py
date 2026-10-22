@@ -433,11 +433,31 @@ def next_workout_document(user_id: int, prog: Dict[str, Any], today: Optional[da
     Ближайшая тренировка по циклу (следующий день после последнего отчёта) с текущими рабочими весами.
     today — сегодняшняя дата: если ближайшая тренировка уже в новой неделе программы, в плане вариант новой недели.
     """
-    day = _day_by_name(prog, expected_day_name(prog, db.get_cycle_log(user_id, prog)))
+    cycle = db.get_cycle_log(user_id, prog)
+    when = next_workout_date(user_id, today) if today is not None else None
+    if cycle is None and when is not None:
+        name = _first_cycle_day_name(user_id, prog, when)   # отчётов и пропусков ещё нет: день — по дате ближайшей тренировки
+    else:
+        name = expected_day_name(prog, cycle)
+    day = _day_by_name(prog, name)
     current = {ex["id"]: ex["target_weight"] for ex in day["exercises"]}
-    if today is not None:
-        day, current = variants.plan_view(prog, day, current, next_workout_date(user_id, today))
+    if when is not None:
+        day, current = variants.plan_view(prog, day, current, when)
     return _plan_document("Ближайшая тренировка", day, current)
+
+
+def _first_cycle_day_name(user_id: int, prog: Dict[str, Any], when: datetime.date) -> str:
+    """
+    День программы для ближайшей тренировки, когда цикл ещё не начался (новая программа без отчётов и пропусков).
+    День №i программы соответствует i-му дню расписания (так программа и составляется), поэтому если ближайшая
+    тренировка в пятницу, а расписание Пн/Ср/Пт, это день 3, а не первый. Если расписания нет или число дней
+    программы не совпадает с ним — как раньше, первый день.
+    """
+    names = [d["day_name"] for d in prog["days"]]
+    schedule = sorted((db.get_user_profile(user_id) or {}).get("training_days") or [])
+    if len(schedule) == len(names) and when.weekday() in schedule:
+        return names[schedule.index(when.weekday())]
+    return expected_day_name(prog, None)
 
 
 REPORT_BACK_DAYS = 6    # отчёт «за прошедшую тренировку» принимаем не дальше чем на столько дней назад
