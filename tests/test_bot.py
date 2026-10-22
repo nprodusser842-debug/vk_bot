@@ -1283,15 +1283,15 @@ class TechniqueTest(DbTestCase):
     def test_gif_base_covers_exercises_and_notes_are_valid(self):
         from core import exercise_videos, technique
         # упражнения без гифки — список осознанный: новое упражнение в библиотеке заставит либо добавить гифку, либо дописать сюда
-        no_gif = {"pike_pushups"}
-        self.assertEqual(set(exercises_db.EXERCISES_BY_ID) - set(exercise_videos.VIDEO_URLS), no_gif)
+        # у всех упражнений библиотеки теперь есть гифка
+        self.assertEqual(set(exercises_db.EXERCISES_BY_ID) - set(exercise_videos.VIDEO_URLS), set())
         self.assertLessEqual(set(exercise_videos.VIDEO_URLS), set(exercises_db.EXERCISES_BY_ID))
         self.assertEqual(exercise_videos.VIDEO_URLS["plank"], f"{exercise_videos.BASE_URL}/plank.gif")
         self.assertLessEqual(set(exercise_videos.VIDEO_NOTES), set(exercise_videos.VIDEO_URLS))
         reply = technique.technique_reply("румынская тяга с гантелями", None)
         self.assertIn("romanian_deadlift_dumbbells.gif", reply)
         self.assertIn("со штангой", reply)  # пояснение, что на гифке близкий вариант
-        self.assertIn("пока нет", technique.technique_reply("пайк", None))
+        self.assertIn("pike_pushups.gif", technique.technique_reply("пайк", None))
 
     def test_search_by_name_alias_and_number(self):
         from core import technique
