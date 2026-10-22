@@ -105,6 +105,32 @@ class ExplicitSkipTest(SkipCase):
         self.assertEqual(self.files, ["День 2.docx"])
 
 
+class NextWorkoutOnNewProgramTest(SkipCase):
+    """Новая программа без отчётов: /next даёт день на ближайшую тренировку по календарю, а не первый день."""
+    THU = datetime.datetime(2026, 10, 15, 10, 0)   # расписание Пн/Ср/Пт: ближайшая тренировка — завтра, пятница
+
+    def next_file(self, now):
+        self.files.clear()
+        self.say("/next", now)
+        return self.files
+
+    def test_thursday_gives_friday_day(self):
+        self.assertEqual(self.next_file(self.THU), ["День 3.docx"])
+
+    def test_training_day_without_report_gives_todays_day(self):
+        self.assertEqual(self.next_file(MON), ["День 1.docx"])
+        self.assertEqual(self.next_file(WED), ["День 2.docx"])
+
+    def test_after_report_the_cycle_still_rules(self):
+        self.log("2026-10-12", "День 1")
+        self.assertEqual(self.next_file(TUE), ["День 2.docx"])
+
+    def test_without_matching_schedule_falls_back_to_first_day(self):
+        profile = {**db.get_user_profile(UID), "training_days": [0, 4]}   # 2 дня расписания при 3 днях программы
+        with mock.patch.object(db, "get_user_profile", return_value=profile):
+            self.assertEqual(self.next_file(self.THU), ["День 1.docx"])
+
+
 class SilentSkipTest(SkipCase):
     def test_next_morning_bot_asks_where_the_report_is(self):
         sent = self.morning()
