@@ -433,31 +433,32 @@ def next_workout_document(user_id: int, prog: Dict[str, Any], today: Optional[da
     Ближайшая тренировка по циклу (следующий день после последнего отчёта) с текущими рабочими весами.
     today — сегодняшняя дата: если ближайшая тренировка уже в новой неделе программы, в плане вариант новой недели.
     """
-    cycle = db.get_cycle_log(user_id, prog)
     when = next_workout_date(user_id, today) if today is not None else None
-    if cycle is None and when is not None:
-        name = _first_cycle_day_name(user_id, prog, when)   # отчётов и пропусков ещё нет: день — по дате ближайшей тренировки
-    else:
-        name = expected_day_name(prog, cycle)
-    day = _day_by_name(prog, name)
+    day = _day_by_name(prog, cycle_day_name(user_id, prog, when))
     current = {ex["id"]: ex["target_weight"] for ex in day["exercises"]}
     if when is not None:
         day, current = variants.plan_view(prog, day, current, when)
     return _plan_document("Ближайшая тренировка", day, current)
 
 
-def _first_cycle_day_name(user_id: int, prog: Dict[str, Any], when: datetime.date) -> str:
+def cycle_day_name(
+    user_id: int, prog: Dict[str, Any], when: Optional[datetime.date] = None, cycle: Optional[Dict[str, Any]] = None,
+) -> str:
     """
-    День программы для ближайшей тренировки, когда цикл ещё не начался (новая программа без отчётов и пропусков).
-    День №i программы соответствует i-му дню расписания (так программа и составляется), поэтому если ближайшая
-    тренировка в пятницу, а расписание Пн/Ср/Пт, это день 3, а не первый. Если расписания нет или число дней
-    программы не совпадает с ним — как раньше, первый день.
+    День программы на тренировку даты when. Цикл уже идёт (есть отчёт или пропуск) — следующий день после него.
+    Цикл ещё не начался (новая программа без отчётов и пропусков) — день по дате: день №i программы соответствует
+    i-му дню расписания (так программа и составляется), поэтому если ближайшая тренировка в пятницу, а расписание
+    Пн/Ср/Пт, это день 3, а не первый. Нет даты или расписания, либо число дней программы не совпадает с ним —
+    как раньше, первый день. cycle можно передать, если он уже получен (иначе берётся последний отчёт/пропуск).
     """
+    if cycle is None:
+        cycle = db.get_cycle_log(user_id, prog)
     names = [d["day_name"] for d in prog["days"]]
-    schedule = sorted((db.get_user_profile(user_id) or {}).get("training_days") or [])
-    if len(schedule) == len(names) and when.weekday() in schedule:
-        return names[schedule.index(when.weekday())]
-    return expected_day_name(prog, None)
+    if cycle is None and when is not None:
+        schedule = sorted((db.get_user_profile(user_id) or {}).get("training_days") or [])
+        if len(schedule) == len(names) and when.weekday() in schedule:
+            return names[schedule.index(when.weekday())]
+    return expected_day_name(prog, cycle)
 
 
 REPORT_BACK_DAYS = 6    # отчёт «за прошедшую тренировку» принимаем не дальше чем на столько дней назад
@@ -593,7 +594,7 @@ def _register_skips(
     """Записывает пропуски по слотам по порядку; возвращает названия пропущенных дней и состояние цикла после них."""
     names = []
     for slot in slots:
-        day_name = expected_day_name(prog, cycle)
+        day_name = cycle_day_name(user_id, prog, slot, cycle)
         db.add_skip(user_id, prog["id"], slot.isoformat(), day_name, today.isoformat())
         cycle = {"day_name": day_name, "workout_date": slot.isoformat(), "skipped": True}
         names.append(day_title(_day_by_name(prog, day_name), emoji=False))
@@ -609,9 +610,9 @@ def _skip_reply(
     прогрессии после пропуска нет. План уходит Word-файлом (doc_out), а без него — текстом.
     """
     cycle = db.get_cycle_log(user_id, prog)
-    upcoming = _day_by_name(prog, expected_day_name(prog, cycle))
-    current = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
     when = next_workout_date(user_id, now.date())   # сегодня — только если сегодняшняя тренировка ещё впереди
+    upcoming = _day_by_name(prog, cycle_day_name(user_id, prog, when, cycle))
+    current = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
     upcoming, current = variants.plan_view(prog, upcoming, current, when)
     if len(skipped) == 1:
         head = f"🔁 Тренировку «{skipped[0]}» засчитываю как пропущенную — программа идёт дальше."
@@ -658,7 +659,8 @@ def missed_check_text(user_id: int, now: datetime.datetime) -> Optional[str]:
     yesterday = today - datetime.timedelta(days=1)
     if yesterday not in slots:
         return None
-    what = f" ({day_title(_day_by_name(prog, expected_day_name(prog, cycle)), emoji=False)})" if len(slots) == 1 else ""
+    what = (f" ({day_title(_day_by_name(prog, cycle_day_name(user_id, prog, slots[0], cycle)), emoji=False)})"
+            if len(slots) == 1 else "")
     return (f"❓ Вчера ({format_slot(yesterday)}) по расписанию была тренировка{what}, а отчёта нет. "
             "Если ты тренировался — пришли отчёт, вдруг просто забыл его скинуть. Если пропустил — так и напиши. "
             "Если до вечера ответа не будет, посчитаю тренировку пропущенной и пришлю план на следующую.")
@@ -716,12 +718,12 @@ def process_workout_report(
         weights_override = previous_log["weights_before"] or None
         last_two = db.get_recent_logs(user_id, limit=2, program_id=prog["id"])
         prior = last_two[1] if len(last_two) > 1 else None
-        expected = expected_day_name(prog, prior)
+        expected = cycle_day_name(user_id, prog, _log_date(previous_log), prior)
     else:
         if db.has_submitted_on(user_id, today):
             return ("Отчёт за сегодня уже принят. Если нужно что-то поправить, напиши сообщение, "
                     "которое начинается с «Исправление:», например: «Исправление: присед был 95, а не 90».")
-        expected = expected_day_name(prog, db.get_cycle_log(user_id, prog))
+        expected = cycle_day_name(user_id, prog, report_date or now.date())
 
     date_line = f"[Дата отправки отчёта: {now.date().isoformat()}, {DAY_NAMES_RU[now.weekday()]}]"
     if report_date and report_date != now.date():

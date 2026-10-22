@@ -335,7 +335,8 @@ class MixedDisplayTest(DbTestCase):
 
     def test_reminders_name_the_place(self):
         self.assertIn("День 1 · 🏋️ Зал", reminders.build_morning_text(UID, 0))
-        self.assertIn("День 1 · 🏋️ Зал", reminders.build_evening_text(UID, 2, "2026-10-13"))
+        # завтра среда — второй день расписания Пн/Ср/Пт, у программы без отчётов это день 2
+        self.assertIn("День 2 · 🌳 Улица", reminders.build_evening_text(UID, 2, "2026-10-13"))
 
     def test_single_place_program_looks_as_before(self):
         db.get_or_create_user(92)

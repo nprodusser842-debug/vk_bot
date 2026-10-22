@@ -33,17 +33,18 @@ def _minutes_hint(user_id: int, weekday: int) -> str:
     return f", около {minutes} мин" if minutes else ""
 
 
-def _expected_day_name(user_id: int) -> Optional[str]:
+def _expected_day_name(user_id: int, when: Optional[datetime.date] = None) -> Optional[str]:
     """
     Ближайший по циклу день программы для напоминания (None, если определить нельзя). Для смешанной программы
     к названию добавляется место дня: «День 2 · 🌳 Улица» — атлет сразу знает, куда идти и что брать.
+    when — дата тренировки: у новой программы без отчётов день определяется по ней (см. coach.cycle_day_name).
     """
     prog = db.get_active_program(user_id)
     if not prog:
         return None
     try:
         # цикл от последнего отчёта или пропуска (как в /next_workout), у новой версии программы — от предшественницы
-        name = coach.expected_day_name(prog, db.get_cycle_log(user_id, prog))
+        name = coach.cycle_day_name(user_id, prog, when)
         day = next((d for d in prog["days"] if d["day_name"] == name), None)
         return coach.day_title(day) if day else name
     except Exception:
@@ -55,7 +56,7 @@ def build_evening_text(user_id: int, tomorrow_weekday: int, today: str) -> str:
     today_weekday = datetime.date.fromisoformat(today).weekday()
     # Если сегодня тоже тренировка и отчёта по ней ещё нет, непонятно, какой день будет завтра — не гадаем
     today_pending = today_weekday in (profile.get("training_days") or []) and not db.has_submitted_on(user_id, today)
-    day = None if today_pending else _expected_day_name(user_id)
+    day = None if today_pending else _expected_day_name(user_id, datetime.date.fromisoformat(today) + datetime.timedelta(days=1))
     day_part = f": {day}" if day else ""
     return (
         f"🔔 Завтра тренировка{day_part}{_minutes_hint(user_id, tomorrow_weekday)}. "
@@ -71,7 +72,7 @@ def _has_unresolved_slot(user_id: int, today: datetime.date) -> bool:
 
 def build_morning_text(user_id: int, weekday: int, today: Optional[datetime.date] = None) -> str:
     # вчерашняя тренировка ещё не разобрана (отчёт или пропуск) — день не называем, чтобы не гадать
-    day = None if today and _has_unresolved_slot(user_id, today) else _expected_day_name(user_id)
+    day = None if today and _has_unresolved_slot(user_id, today) else _expected_day_name(user_id, today)
     day_part = f": {day}" if day else ""
     return (
         f"☀️ Сегодня тренировка{day_part}{_minutes_hint(user_id, weekday)}. "

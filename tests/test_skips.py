@@ -131,6 +131,36 @@ class NextWorkoutOnNewProgramTest(SkipCase):
             self.assertEqual(self.next_file(self.THU), ["День 1.docx"])
 
 
+class NewProgramDayEverywhereTest(SkipCase):
+    """Новая программа без отчётов: напоминания, подсказка модели и пропуск тоже берут день по дате, а не «День 1»."""
+    THU = datetime.datetime(2026, 10, 15, 10, 0)   # расписание Пн/Ср/Пт: ближайшая тренировка — пятница, день 3
+
+    def setUp(self):
+        super().setUp()
+        # программа создана в среду 14.10: Пн и Ср до неё не «пропущены», разбирать нечего
+        patcher = mock.patch.object(db, "first_program_date", return_value="2026-10-14")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_evening_reminder_names_the_day_of_tomorrow(self):
+        self.assertIn("Завтра тренировка: День 3", reminders.build_evening_text(UID, 4, "2026-10-15"))
+
+    def test_morning_reminder_names_the_day_of_today(self):
+        friday = datetime.date(2026, 10, 16)
+        self.assertIn("Сегодня тренировка: День 3", reminders.build_morning_text(UID, 4, friday))
+
+    def test_report_hint_uses_the_report_date(self):
+        friday = datetime.datetime(2026, 10, 16, 19, 0)
+        with mock.patch.object(coach.llm, "chat_json", return_value=ok("День 3")) as m:
+            coach.process_workout_report(UID, "жим 60х10", friday)
+        self.assertIn("[ОЖИДАЕМЫЙ ДЕНЬ]\nДень 3", m.call_args.args[0][1]["content"])
+
+    def test_skip_before_any_report_closes_the_day_of_that_slot(self):
+        wed = datetime.datetime(2026, 10, 14, 19, 0)
+        self.say("Сегодня пропускаю", wed, SKIPPED)
+        self.assertEqual(self.expected(), "День 3")                    # пропущена среда = день 2, дальше день 3
+
+
 class SilentSkipTest(SkipCase):
     def test_next_morning_bot_asks_where_the_report_is(self):
         sent = self.morning()
