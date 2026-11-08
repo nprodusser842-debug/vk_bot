@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>AI-тренер</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="title">AI-тренер</div>
+    <div class="sub" id="status" aria-live="polite"></div>
+  </header>
+  <main id="log" class="log" aria-live="polite"></main>
+  <div id="start" class="start" hidden>
+    <p>Я составлю тренировки под твою цель и буду пересчитывать веса по твоим отчётам.</p>
+    <button id="startBtn" type="button" class="btn primary">Начать</button>
+  </div>
+  <div id="typing" class="typing" hidden><span></span><span></span><span></span></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <form id="form" class="composer" autocomplete="off">
+    <textarea id="input" rows="1" maxlength="4000" placeholder="Сообщение" aria-label="Сообщение"></textarea>
+    <button id="send" type="submit" class="btn send" aria-label="Отправить">➤</button>
+  </form>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

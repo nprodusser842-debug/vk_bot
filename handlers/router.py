@@ -108,6 +108,19 @@ def check_rate_limit(user_id: int, now: Optional[float] = None) -> str:
         return "drop"
 
 
+_user_locks: Dict[int, threading.Lock] = {}
+_user_locks_guard = threading.Lock()
+
+
+def user_lock(user_id: int) -> threading.Lock:
+    """
+    Общий замок аккаунта: сообщения одного человека обрабатываются строго по очереди, даже если он
+    пишет одновременно из VK и из веба (каналы делят этот замок).
+    """
+    with _user_locks_guard:
+        return _user_locks.setdefault(user_id, threading.Lock())
+
+
 _usage_lock = threading.Lock()
 _usage: Dict[int, Tuple[str, int]] = {}
 

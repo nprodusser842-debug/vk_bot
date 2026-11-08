@@ -246,8 +246,7 @@ class Bot:
     # ---------- обработка ----------
 
     def _user_lock(self, user_id: int) -> threading.Lock:
-        with self._user_locks_guard:
-            return self._user_locks[user_id]
+        return router.user_lock(user_id)  # замок общий с веб-каналом
 
     def process(self, user_id: int, text: str) -> None:
         with self._user_lock(user_id):
@@ -383,6 +382,27 @@ class Bot:
                 time.sleep(5)
 
 
+def start_web_server(port: int) -> None:
+    """Веб-чат в отдельном потоке рядом с VK-ботом (общая БД, общие замки и лимиты)."""
+    from web.app import create_app
+    from web.service import WebChat
+
+    host = os.getenv("WEB_HOST", "127.0.0.1")
+    secure = os.getenv("WEB_SECURE_COOKIES", "").strip().lower() in ("1", "true", "yes")
+    app = create_app(WebChat(TZ, WORKERS), secure_cookies=secure)
+
+    def serve() -> None:
+        try:
+            from waitress import serve as waitress_serve
+            waitress_serve(app, host=host, port=port, threads=8, ident="trainer")
+        except ImportError:
+            log.warning("waitress не установлен — запускаю встроенный сервер Flask (для личного пользования подходит)")
+            app.run(host=host, port=port, threaded=True)
+
+    threading.Thread(target=serve, name="web", daemon=True).start()
+    log.info("Веб-чат: http://%s:%s", host, port)
+
+
 def main() -> None:
     setup_logging()
 
@@ -393,6 +413,9 @@ def main() -> None:
         sys.exit("Не задан DEEPSEEK_API_KEY. Скопируйте .env.example в .env и впишите ключи.")
 
     db.init_db()
+    web_port = os.getenv("WEB_PORT", "").strip()
+    if web_port.isdigit():
+        start_web_server(int(web_port))
     try:
         Bot(vk_token).run()
     except KeyboardInterrupt:

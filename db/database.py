@@ -7,8 +7,10 @@
 Все метки времени created_at / updated_at хранятся в UTC (CURRENT_TIMESTAMP).
 """
 
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
@@ -288,6 +290,18 @@ def init_db():
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id, id)")
 
+        # 11. Веб-сессии: браузер хранит случайный токен в cookie, в БД лежит только его хеш
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS web_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id)")
+
         # --- Миграция старых баз: добавляем недостающие колонки ---
         _ensure_column(cursor, "profiles", "sex", "TEXT")
         _ensure_column(cursor, "profiles", "days_per_week", "INTEGER")
@@ -442,6 +456,48 @@ def link_identity(user_id: int, provider: str, external_id: str) -> bool:
             (provider, external_id, user_id),
         )
         return True
+
+
+# ==================== ВЕБ-СЕССИИ ====================
+
+SESSION_DAYS = 90
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_session(user_id: int) -> str:
+    """Новая веб-сессия аккаунта. Возвращает токен для cookie (в БД хранится только его хеш)."""
+    token = secrets.token_urlsafe(32)
+    with get_connection() as conn:
+        conn.execute("INSERT INTO web_sessions (token_hash, user_id) VALUES (?, ?)", (_token_hash(token), user_id))
+    return token
+
+
+def get_session_user(token: Optional[str]) -> Optional[int]:
+    """Аккаунт по токену из cookie; None — токена нет, он неверный или сессия старше SESSION_DAYS без активности."""
+    if not token or len(token) > 200:
+        return None
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM web_sessions WHERE token_hash = ? AND last_seen > datetime('now', ?)",
+            (_token_hash(token), f"-{SESSION_DAYS} days"),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE web_sessions SET last_seen = CURRENT_TIMESTAMP WHERE token_hash = ? "
+            "AND last_seen < datetime('now', '-1 hour')", (_token_hash(token),),
+        )
+        return row["user_id"]
+
+
+def delete_session(token: Optional[str]) -> None:
+    """Выход: сессия удаляется, токен перестаёт работать."""
+    if token:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM web_sessions WHERE token_hash = ?", (_token_hash(token),))
 
 
 # ==================== ИСТОРИЯ ПЕРЕПИСКИ ====================
