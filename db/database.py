@@ -271,6 +271,23 @@ def init_db():
             (WEB_ID_START,),
         )
 
+        # 10. История переписки с ботом. Сюда попадает всё, что бот отправляет (включая напоминания, которые он пишет сам),
+        #     поэтому веб-клиент видит ту же переписку, что и VK. Word-файл хранится прямо в сообщении.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            direction TEXT NOT NULL,               -- 'in' (от человека) | 'out' (от бота)
+            text TEXT NOT NULL,
+            keyboard TEXT,                         -- JSON кнопок (core.ui.Keyboard.to_dict) или NULL
+            file_name TEXT,                        -- имя прикреплённого .docx
+            file_data BLOB,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id, id)")
+
         # --- Миграция старых баз: добавляем недостающие колонки ---
         _ensure_column(cursor, "profiles", "sex", "TEXT")
         _ensure_column(cursor, "profiles", "days_per_week", "INTEGER")
@@ -425,6 +442,61 @@ def link_identity(user_id: int, provider: str, external_id: str) -> bool:
             (provider, external_id, user_id),
         )
         return True
+
+
+# ==================== ИСТОРИЯ ПЕРЕПИСКИ ====================
+
+def add_message(
+    user_id: int, direction: str, text: str, keyboard: Optional[Dict[str, Any]] = None,
+    file_name: Optional[str] = None, file_data: Optional[bytes] = None,
+) -> int:
+    """Сохраняет сообщение в историю и возвращает его id. direction: 'in' или 'out'."""
+    if direction not in ("in", "out"):
+        raise ValueError(f"Неизвестное направление сообщения: {direction}")
+    with get_connection() as conn:
+        cur = conn.execute(
+            "INSERT INTO messages (user_id, direction, text, keyboard, file_name, file_data) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, direction, text, json.dumps(keyboard, ensure_ascii=False) if keyboard else None,
+             file_name, file_data),
+        )
+        return cur.lastrowid
+
+
+def get_messages(user_id: int, after_id: int = 0, limit: int = 100) -> List[Dict[str, Any]]:
+    """
+    Сообщения аккаунта по возрастанию id. С after_id — только новые после него (для опроса веб-клиентом);
+    без него — последние limit сообщений (для первой загрузки). Содержимое файла не отдаётся: только has_file.
+    """
+    limit = max(1, min(int(limit), 500))
+    cols = "id, direction, text, keyboard, file_name, file_data IS NOT NULL AS has_file, created_at"
+    with get_connection() as conn:
+        if after_id:
+            rows = conn.execute(
+                f"SELECT {cols} FROM messages WHERE user_id = ? AND id > ? ORDER BY id LIMIT ?",
+                (user_id, after_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT * FROM (SELECT {cols} FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id",
+                (user_id, limit),
+            ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["keyboard"] = _loads(item["keyboard"], None)
+        item["has_file"] = bool(item["has_file"])
+        result.append(item)
+    return result
+
+
+def get_message_file(user_id: int, message_id: int) -> Optional[Dict[str, Any]]:
+    """Файл из сообщения ({'name', 'data'}); только для владельца сообщения. None — файла нет или он чужой."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT file_name, file_data FROM messages WHERE id = ? AND user_id = ? AND file_data IS NOT NULL",
+            (message_id, user_id),
+        ).fetchone()
+    return {"name": row["file_name"], "data": bytes(row["file_data"])} if row else None
 
 
 def update_fsm_state(user_id: int, new_state: str, draft_update: Optional[Dict[str, Any]] = None) -> bool:

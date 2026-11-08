@@ -5,6 +5,7 @@
 
 import threading
 import unittest
+from unittest import mock
 
 from test_bot import DbTestCase
 
@@ -96,6 +97,92 @@ class BotSendRoutingTest(DbTestCase):
         bot, sent = self.make_bot()
         bot.send(555, "привет")
         self.assertEqual([m["user_id"] for m in sent], [555])
+
+
+class KeyboardTest(unittest.TestCase):
+    def test_neutral_keyboard_to_dict_and_labels(self):
+        from handlers import onboarding
+        kb = onboarding.get_step_keyboard("STEP_GOAL", {})
+        self.assertIn("Набор массы (гипертрофия)", kb.labels())
+        data = kb.to_dict()
+        self.assertTrue(data["one_time"])
+        self.assertEqual(data["rows"][0][0], {"label": "Набор массы (гипертрофия)", "style": "primary"})
+        import json
+        json.dumps(data, ensure_ascii=False)  # сериализуется для веба и БД
+
+    def test_vk_json_contains_all_buttons(self):
+        from core.ui import Color, Keyboard
+        kb = Keyboard.build([[("Да", Color.POSITIVE), ("Нет", Color.NEGATIVE)]])
+        out = kb.to_vk_json()
+        self.assertIn("Да", out)
+        self.assertIn("Нет", out)
+
+
+class MessageHistoryTest(DbTestCase):
+    def test_history_order_limit_and_incremental_read(self):
+        uid = db.create_account()
+        ids = [db.add_message(uid, "out" if i % 2 else "in", f"m{i}") for i in range(5)]
+        self.assertEqual([m["text"] for m in db.get_messages(uid)], ["m0", "m1", "m2", "m3", "m4"])
+        self.assertEqual([m["text"] for m in db.get_messages(uid, limit=2)], ["m3", "m4"])  # последние, по порядку
+        self.assertEqual([m["text"] for m in db.get_messages(uid, after_id=ids[2])], ["m3", "m4"])
+        self.assertEqual(db.get_messages(uid, after_id=ids[-1]), [])
+
+    def test_history_is_per_account_and_validates_direction(self):
+        a, b = db.create_account(), db.create_account()
+        db.add_message(a, "in", "секрет")
+        self.assertEqual(db.get_messages(b), [])
+        with self.assertRaises(ValueError):
+            db.add_message(a, "sideways", "x")
+
+    def test_file_is_returned_only_to_owner(self):
+        a, b = db.create_account(), db.create_account()
+        mid = db.add_message(a, "out", "📎", file_name="План.docx", file_data=b"PKdata")
+        msg = db.get_messages(a)[0]
+        self.assertTrue(msg["has_file"])
+        self.assertNotIn("file_data", msg)
+        self.assertEqual(db.get_message_file(a, mid), {"name": "План.docx", "data": b"PKdata"})
+        self.assertIsNone(db.get_message_file(b, mid))
+
+
+class BotHistoryTest(BotSendRoutingTest):
+    def test_send_stores_message_with_keyboard_and_delivers_to_vk(self):
+        from core.ui import Color, Keyboard
+        bot, sent = self.make_bot()
+        web = db.create_account()
+        db.link_identity(web, "vk", "777")
+        bot.send(web, "Выбери", Keyboard.build([[("Да", Color.POSITIVE)]]))
+        msg = db.get_messages(web)[0]
+        self.assertEqual((msg["direction"], msg["text"]), ("out", "Выбери"))
+        self.assertEqual(msg["keyboard"]["rows"][0][0]["label"], "Да")
+        self.assertIn("Да", sent[0]["keyboard"])
+
+    def test_web_only_account_gets_history_but_no_vk_call(self):
+        bot, sent = self.make_bot()
+        web = db.create_account()
+        bot.send(web, "Напоминание")
+        self.assertEqual(sent, [])
+        self.assertEqual([m["text"] for m in db.get_messages(web)], ["Напоминание"])
+
+    def test_document_is_stored_for_download(self):
+        bot, _ = self.make_bot()
+        web = db.create_account()
+        bot.send_document(web, "План.docx", b"PK")
+        msg = db.get_messages(web)[0]
+        self.assertTrue(msg["has_file"])
+        self.assertEqual(db.get_message_file(web, msg["id"])["data"], b"PK")
+
+    def test_history_failure_does_not_block_vk_delivery(self):
+        bot, sent = self.make_bot()
+        with mock.patch.object(db, "add_message", side_effect=RuntimeError("disk")):
+            bot.send(555, "привет")
+        self.assertEqual([m["user_id"] for m in sent], [555])
+
+    def test_incoming_vk_message_is_stored_under_account(self):
+        bot, _ = self.make_bot()
+        bot.executor = mock.Mock()
+        bot.on_message(321, "Привет<br>тренер")
+        self.assertEqual([(m["direction"], m["text"]) for m in db.get_messages(321)], [("in", "Привет\nтренер")])
+        bot.executor.submit.assert_called_once()
 
 
 if __name__ == "__main__":

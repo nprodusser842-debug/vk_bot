@@ -696,6 +696,7 @@ class MainTest(DbTestCase):
                 raise FakeApiError(901)
 
         bot.vk = types.SimpleNamespace(messages=Denied())
+        db.get_or_create_user(7)  # история сообщений привязана к существующему аккаунту
         with mock.patch.object(main.vk_api.exceptions, "ApiError", FakeApiError):
             with self.assertLogs("trainer-bot", level="ERROR") as logs:
                 bot.send(7, "Привет")

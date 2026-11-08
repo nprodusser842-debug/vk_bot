@@ -96,7 +96,7 @@ def snooze(user_id: int, today: datetime.date, days: int) -> None:
     db.update_profile_fields(user_id, {"refresh_next_offer": (today + datetime.timedelta(days=days)).isoformat()})
 
 
-def send_refresh_offers(now: datetime.datetime, send: Callable[..., None], keyboard: Optional[str] = None) -> int:
+def send_refresh_offers(now: datetime.datetime, send: Callable[..., None], keyboard: Optional[Any] = None) -> int:
     """Вызывать раз в день в OFFER_HOUR: предлагает обновление тем, кому оно уже нужно. Возвращает число предложений."""
     today = now.date()
     sent = 0

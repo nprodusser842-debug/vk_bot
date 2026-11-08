@@ -146,19 +146,40 @@ class Bot:
         return user_id if 0 < user_id < db.WEB_ID_START and external is None else None
 
     def send(self, user_id: int, text: str, keyboard=None) -> None:
+        """Ответ бота: сохраняется в историю (её читает веб-клиент) и уходит в VK, если он привязан к аккаунту."""
+        self._remember(user_id, "out", text, keyboard=keyboard)
+        self._send_vk_text(user_id, text, keyboard)
+
+    @staticmethod
+    def _remember(user_id: int, direction: str, text: str, keyboard=None, file_name=None, file_data=None) -> None:
+        """Пишет сообщение в историю. Сбой записи не должен мешать доставке, поэтому только лог."""
+        try:
+            kb = keyboard.to_dict() if hasattr(keyboard, "to_dict") else None
+            db.add_message(user_id, direction, text, kb, file_name, file_data)
+        except Exception:
+            log.exception("Не удалось сохранить сообщение в историю (аккаунт %s)", user_id)
+
+    def _send_vk_text(self, user_id: int, text: str, keyboard=None) -> None:
+        """Отправка текста в VK (без записи в историю). keyboard — нейтральный Keyboard или готовый JSON VK."""
         vk_id = self._vk_id(user_id)
         if vk_id is None:
             log.debug("У аккаунта %s нет привязанного VK — сообщение в VK не отправляю", user_id)
             return
+        vk_keyboard = keyboard.to_vk_json() if hasattr(keyboard, "to_vk_json") else keyboard
         parts = split_message(text)
         for i, part in enumerate(parts):
             params = {"user_id": vk_id, "random_id": get_random_id(), "message": part}
-            if keyboard and i == len(parts) - 1:
-                params["keyboard"] = keyboard
+            if vk_keyboard and i == len(parts) - 1:
+                params["keyboard"] = vk_keyboard
             if not self._send_one(user_id, params):
                 return
 
     def send_document(self, user_id: int, filename: str, data: bytes) -> None:
+        """Word-файл: сохраняется в историю (веб отдаёт его на скачивание) и уходит в VK, если он привязан."""
+        self._remember(user_id, "out", "📎 План в Word", file_name=filename, file_data=data)
+        self._send_vk_document(user_id, filename, data)
+
+    def _send_vk_document(self, user_id: int, filename: str, data: bytes) -> None:
         """
         Загружает .docx в VK и отправляет пользователю. Для ключа сообщества нужно право «Документы».
         Если права нет (ошибка 15) или VK отказал по другой причине, пользователь получает короткое
@@ -169,7 +190,7 @@ class Bot:
             log.debug("У аккаунта %s нет привязанного VK — документ в VK не отправляю", user_id)
             return
         if self._docs_denied:
-            self.send(user_id, DOCS_UNAVAILABLE_TEXT)
+            self._send_vk_text(user_id, DOCS_UNAVAILABLE_TEXT)
             return
         tmp_dir = tempfile.mkdtemp(prefix="vkbot_")
         try:
@@ -193,10 +214,10 @@ class Bot:
                     "До тех пор Word-файлы отправляться не будут, пользователи получают только текст.")
             else:
                 log.error("VK не принял документ для %s (код %s): %s", user_id, code, exc)
-            self.send(user_id, DOCS_UNAVAILABLE_TEXT)
+            self._send_vk_text(user_id, DOCS_UNAVAILABLE_TEXT)
         except Exception:
             log.exception("Не удалось отправить документ пользователю %s", user_id)
-            self.send(user_id, DOCS_UNAVAILABLE_TEXT)
+            self._send_vk_text(user_id, DOCS_UNAVAILABLE_TEXT)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -254,6 +275,7 @@ class Bot:
         if verdict == "warn":
             self.send(user_id, "Слишком много сообщений подряд. Подожди минуту и продолжим.")
             return
+        self._remember(user_id, "in", text)
         self.executor.submit(self.process, user_id, text)
 
     # ---------- напоминания ----------

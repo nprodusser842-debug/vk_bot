@@ -13,6 +13,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from core import coach, generator, llm, progress, refresh
+from core.ui import Color, Keyboard
 from db import database as db
 from handlers import changes, onboarding
 
@@ -54,17 +55,17 @@ def _router():
     return router
 
 
-def _yes_no_keyboard() -> str:
-    color = onboarding.VkKeyboardColor
+def _yes_no_keyboard() -> Keyboard:
+    color = Color
     return onboarding.build_keyboard([[("Да", color.POSITIVE), ("Нет", color.NEGATIVE)]])
 
 
-def _refresh_keyboard() -> str:
-    color = onboarding.VkKeyboardColor
+def _refresh_keyboard() -> Keyboard:
+    color = Color
     return onboarding.build_keyboard([[("Да, обновить", color.POSITIVE)], [("Позже", color.SECONDARY), ("Нет", color.NEGATIVE)]])
 
 
-def refresh_offer_keyboard() -> str:
+def refresh_offer_keyboard() -> Keyboard:
     """Клавиатура под предложение обновить программу (её же использует рассылка в main.py)."""
     return _refresh_keyboard()
 
@@ -391,8 +392,8 @@ def _ask_day_text(now: datetime.datetime, options: List[datetime.date]) -> str:
     )
 
 
-def _day_keyboard(options: List[datetime.date]) -> str:
-    color = onboarding.VkKeyboardColor
+def _day_keyboard(options: List[datetime.date]) -> Keyboard:
+    color = Color
     rows = [[(coach.format_slot(d), color.PRIMARY)] for d in options]
     rows.append([("Отмена", color.NEGATIVE)])
     return onboarding.build_keyboard(rows)

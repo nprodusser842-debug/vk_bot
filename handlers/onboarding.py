@@ -8,7 +8,7 @@
 import re
 from typing import Dict, Optional, Tuple
 
-from vk_api.keyboard import VkKeyboard, VkKeyboardColor
+from core.ui import Color, Keyboard
 
 from core import locations
 from db import database as db
@@ -125,85 +125,79 @@ def _save(user_id: int, state: str, draft: dict) -> None:
     db.update_fsm_state(user_id, state, draft)
 
 
-def build_keyboard(buttons: list, one_time: bool = True) -> str:
-    """Генерирует клавиатуру VK из списка строк/кнопок."""
-    kb = VkKeyboard(one_time=one_time)
-    for i, row in enumerate(buttons):
-        if i > 0:
-            kb.add_line()
-        for label, color in row:
-            kb.add_button(label, color=color)
-    return kb.get_keyboard()
+def build_keyboard(buttons: list, one_time: bool = True) -> Keyboard:
+    """Собирает нейтральную клавиатуру из списка строк кнопок (VK и веб рисуют её каждый по-своему)."""
+    return Keyboard.build(buttons, one_time)
 
 
-def get_step_keyboard(state: str, draft: dict) -> Optional[str]:
+def get_step_keyboard(state: str, draft: dict) -> Optional[Keyboard]:
     """Возвращает клавиатуру под конкретный шаг анкеты."""
     if state == "STEP_GOAL":
         return build_keyboard([
-            [("Набор массы (гипертрофия)", VkKeyboardColor.PRIMARY)],
-            [("Сила (пауэрлифтинг)", VkKeyboardColor.PRIMARY)],
-            [("Сброс веса / Рельеф", VkKeyboardColor.PRIMARY)],
-            [("Поддержание формы / ОФП", VkKeyboardColor.SECONDARY)],
+            [("Набор массы (гипертрофия)", Color.PRIMARY)],
+            [("Сила (пауэрлифтинг)", Color.PRIMARY)],
+            [("Сброс веса / Рельеф", Color.PRIMARY)],
+            [("Поддержание формы / ОФП", Color.SECONDARY)],
         ])
 
     if state == "STEP_EXPERIENCE":
         return build_keyboard([
-            [("Новичок (до 6 месяцев)", VkKeyboardColor.PRIMARY)],
-            [("Средний (от 6 месяцев до 2 лет)", VkKeyboardColor.PRIMARY)],
-            [("Опытный (больше 2 лет)", VkKeyboardColor.PRIMARY)],
+            [("Новичок (до 6 месяцев)", Color.PRIMARY)],
+            [("Средний (от 6 месяцев до 2 лет)", Color.PRIMARY)],
+            [("Опытный (больше 2 лет)", Color.PRIMARY)],
         ])
 
     if state == "STEP_INJURIES":
         return build_keyboard([
-            [("Все суставы здоровы ✅", VkKeyboardColor.POSITIVE)],
-            [("Колени", VkKeyboardColor.NEGATIVE), ("Поясница", VkKeyboardColor.NEGATIVE)],
-            [("Плечи", VkKeyboardColor.NEGATIVE), ("Локти / Кисти", VkKeyboardColor.NEGATIVE)],
-            [("Готово (продолжить) ➡️", VkKeyboardColor.PRIMARY)],
+            [("Все суставы здоровы ✅", Color.POSITIVE)],
+            [("Колени", Color.NEGATIVE), ("Поясница", Color.NEGATIVE)],
+            [("Плечи", Color.NEGATIVE), ("Локти / Кисти", Color.NEGATIVE)],
+            [("Готово (продолжить) ➡️", Color.PRIMARY)],
         ])
 
     if state == "STEP_LOCATION":
         return build_keyboard([
-            [("Тренажерный зал 🏋️", VkKeyboardColor.PRIMARY)],
-            [("Дома 🏠", VkKeyboardColor.SECONDARY)],
-            [("Уличная площадка / Турники 🌳", VkKeyboardColor.SECONDARY)],
-            [("Зал + улица", VkKeyboardColor.PRIMARY), ("Зал + дом", VkKeyboardColor.PRIMARY)],
-            [("Улица + дом", VkKeyboardColor.PRIMARY), ("Зал + улица + дом", VkKeyboardColor.PRIMARY)],
+            [("Тренажерный зал 🏋️", Color.PRIMARY)],
+            [("Дома 🏠", Color.SECONDARY)],
+            [("Уличная площадка / Турники 🌳", Color.SECONDARY)],
+            [("Зал + улица", Color.PRIMARY), ("Зал + дом", Color.PRIMARY)],
+            [("Улица + дом", Color.PRIMARY), ("Зал + улица + дом", Color.PRIMARY)],
         ])
 
     if state in ("STEP_DAY_LOCATIONS", "EDIT_DAY_LOCATIONS"):
-        return build_keyboard([[(AUTO_LOCATIONS_LABEL, VkKeyboardColor.POSITIVE)]])
+        return build_keyboard([[(AUTO_LOCATIONS_LABEL, Color.POSITIVE)]])
 
     if state in ("STEP_SCHEDULE", "EDIT_SCHEDULE"):
         return build_keyboard([
-            [("Пн, Ср, Пт — 60 мин", VkKeyboardColor.PRIMARY)],
-            [("Вт, Чт, Сб — 60 мин", VkKeyboardColor.PRIMARY)],
-            [("Пн-Пт — 45 мин", VkKeyboardColor.SECONDARY)],
+            [("Пн, Ср, Пт — 60 мин", Color.PRIMARY)],
+            [("Вт, Чт, Сб — 60 мин", Color.PRIMARY)],
+            [("Пн-Пт — 45 мин", Color.SECONDARY)],
         ])
 
     if state == "STEP_WEIGHTS_RANGE":
         return build_keyboard([
-            [("Стандартный набор ✅", VkKeyboardColor.POSITIVE)],
+            [("Стандартный набор ✅", Color.POSITIVE)],
         ])
 
     if state == "STEP_SPLIT":
         return build_keyboard([
-            [(SPLIT_LABELS["full_body"], VkKeyboardColor.PRIMARY)],
-            [(SPLIT_LABELS["upper_lower"], VkKeyboardColor.PRIMARY)],
-            [(SPLIT_LABELS["ppl"], VkKeyboardColor.PRIMARY)],
-            [(SPLIT_LABELS["bro_split"], VkKeyboardColor.SECONDARY)],
+            [(SPLIT_LABELS["full_body"], Color.PRIMARY)],
+            [(SPLIT_LABELS["upper_lower"], Color.PRIMARY)],
+            [(SPLIT_LABELS["ppl"], Color.PRIMARY)],
+            [(SPLIT_LABELS["bro_split"], Color.SECONDARY)],
         ])
 
     if state == "STEP_MUSCLE_PREFS":
         return build_keyboard([
-            [(NO_MUSCLE_PREFS_LABEL, VkKeyboardColor.POSITIVE)],
-            [("Упор на спину и плечи", VkKeyboardColor.PRIMARY), ("Упор на ноги", VkKeyboardColor.PRIMARY)],
-            [("Упор на грудь и руки", VkKeyboardColor.PRIMARY)],
+            [(NO_MUSCLE_PREFS_LABEL, Color.POSITIVE)],
+            [("Упор на спину и плечи", Color.PRIMARY), ("Упор на ноги", Color.PRIMARY)],
+            [("Упор на грудь и руки", Color.PRIMARY)],
         ])
 
     if state == "STEP_PROGRAM_CHOICE":
         return build_keyboard([
-            [("У меня есть своя программа 📋", VkKeyboardColor.PRIMARY)],
-            [("Составить мне с нуля 🤖", VkKeyboardColor.POSITIVE)],
+            [("У меня есть своя программа 📋", Color.PRIMARY)],
+            [("Составить мне с нуля 🤖", Color.POSITIVE)],
         ])
 
     return None
@@ -1027,7 +1021,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
     """
     Основной диспетчер FSM.
     Принимает user_id, текст сообщения и текущую запись пользователя из БД.
-    Возвращает: (текст_ответа, vk_keyboard_json | None)
+    Возвращает: (текст_ответа, Keyboard | None)
     """
     state = user_data["fsm_state"]
     draft = dict(user_data.get("fsm_draft") or {})

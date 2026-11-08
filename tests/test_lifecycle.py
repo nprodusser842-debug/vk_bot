@@ -93,7 +93,7 @@ class OffScheduleReportTest(LifecycleCase):
         texts, keyboards, _ = self.say(self.REPORT, TUE)
         self.assertEqual(self.state(), "ASK_REPORT_DAY")
         self.assertIn("за какую тренировку", texts[-1])
-        self.assertIn("12.10", keyboards[-1])                       # вчерашний слот предложен
+        self.assertTrue(any("12.10" in label for label in keyboards[-1].labels()))                       # вчерашний слот предложен
         self.assertIsNone(db.get_last_log(UID))                     # пока ничего не принято, веса не тронуты
 
     def test_answer_binds_report_to_that_training_day(self):
