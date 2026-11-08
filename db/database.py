@@ -313,6 +313,24 @@ def init_db():
         );
         """)
 
+        # 13. Одноразовые коды для входа через VK и привязки VK к веб-аккаунту: сайт показывает код,
+        #     человек отправляет его боту в VK. В БД лежат только хеши (кода и «пропуска» браузера).
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS vk_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code_hash TEXT NOT NULL UNIQUE,
+            poll_hash TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,                    -- 'link' (привязать VK к текущему аккаунту) | 'login' (войти в аккаунт VK)
+            user_id INTEGER,                       -- веб-аккаунт, к которому привязываем (для 'link')
+            status TEXT NOT NULL DEFAULT 'pending',-- pending | confirmed | conflict | done | failed
+            reason TEXT,                           -- причина отказа (для failed)
+            vk_account_id INTEGER,                 -- аккаунт того, кто прислал код в VK
+            expires_at REAL NOT NULL,              -- unix-время
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL
+        );
+        """)
+
         # --- Миграция старых баз: добавляем недостающие колонки ---
         _ensure_column(cursor, "profiles", "sex", "TEXT")
         _ensure_column(cursor, "profiles", "days_per_week", "INTEGER")
@@ -509,6 +527,112 @@ def delete_session(token: Optional[str]) -> None:
     if token:
         with get_connection() as conn:
             conn.execute("DELETE FROM web_sessions WHERE token_hash = ?", (_token_hash(token),))
+
+
+# ==================== СЛИЯНИЕ АККАУНТОВ И КОДЫ ПРИВЯЗКИ VK ====================
+
+def account_has_data(user_id: int) -> bool:
+    """Есть ли у аккаунта то, что жалко потерять: анкета, программа или отчёты о тренировках."""
+    with get_connection() as conn:
+        for table in ("profiles", "programs", "workout_logs"):
+            if conn.execute(f"SELECT 1 FROM {table} WHERE user_id = ? LIMIT 1", (user_id,)).fetchone():
+                return True
+    return False
+
+
+def delete_sessions_for_user(user_id: int) -> int:
+    """Закрывает все веб-входы аккаунта. Возвращает, сколько сессий закрыто."""
+    with get_connection() as conn:
+        return conn.execute("DELETE FROM web_sessions WHERE user_id = ?", (user_id,)).rowcount
+
+
+def merge_accounts(keep_id: int, drop_id: int) -> str:
+    """
+    Оставляет аккаунт keep_id, а drop_id удаляет вместе со всеми его данными (программы, отчёты, переписка).
+    Привязка VK, логин и веб-сессии удаляемого аккаунта переходят к оставляемому.
+    'ok' или причина отказа: 'same' | 'no_user' | 'both_vk' | 'both_login'. Всё в одной транзакции.
+    """
+    if keep_id == drop_id:
+        return "same"
+    with get_connection(immediate=True) as conn:
+        for uid in (keep_id, drop_id):
+            if not conn.execute("SELECT 1 FROM users WHERE user_id = ?", (uid,)).fetchone():
+                return "no_user"
+        def has(table: str, uid: int) -> bool:
+            sql = f"SELECT 1 FROM {table} WHERE user_id = ?" + (" AND provider = 'vk'" if table == "identities" else "")
+            return bool(conn.execute(sql, (uid,)).fetchone())
+        if has("identities", keep_id) and has("identities", drop_id):
+            return "both_vk"
+        if has("web_credentials", keep_id) and has("web_credentials", drop_id):
+            return "both_login"
+        for table in ("identities", "web_credentials", "web_sessions"):
+            conn.execute(f"UPDATE {table} SET user_id = ? WHERE user_id = ?", (keep_id, drop_id))
+        conn.execute("DELETE FROM users WHERE user_id = ?", (drop_id,))  # остальное удалится каскадом
+        return "ok"
+
+
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # без похожих символов: I, O, 0, 1
+CODE_TTL_SECONDS = 600
+
+
+def normalize_code(code: str) -> str:
+    return "".join(ch for ch in (code or "").upper() if ch.isalnum())
+
+
+def create_vk_code(kind: str, user_id: Optional[int], now: Optional[float] = None) -> Dict[str, str]:
+    """
+    Новый одноразовый код (показывается человеку, например 'ABCD-EFGH') и секрет браузера poll_token (по нему
+    сайт узнаёт результат). У аккаунта одновременно один действующий код: старые удаляются.
+    """
+    import time as _time
+    now = _time.time() if now is None else now
+    raw = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+    poll_token = secrets.token_urlsafe(24)
+    with get_connection(immediate=True) as conn:
+        conn.execute("DELETE FROM vk_codes WHERE expires_at < ?", (now - 3600,))
+        if user_id is not None:
+            conn.execute("DELETE FROM vk_codes WHERE user_id = ? AND status IN ('pending', 'conflict')", (user_id,))
+        conn.execute(
+            "INSERT INTO vk_codes (code_hash, poll_hash, kind, user_id, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (_token_hash(raw), _token_hash(poll_token), kind, user_id, now + CODE_TTL_SECONDS),
+        )
+    return {"code": f"{raw[:4]}-{raw[4:]}", "poll_token": poll_token}
+
+
+def find_pending_code(code: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    import time as _time
+    now = _time.time() if now is None else now
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM vk_codes WHERE code_hash = ? AND status = 'pending' AND expires_at > ?",
+            (_token_hash(normalize_code(code)), now),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_vk_code_by_poll(poll_token: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not poll_token or len(poll_token) > 200:
+        return None
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM vk_codes WHERE poll_hash = ?", (_token_hash(poll_token),)).fetchone()
+    return dict(row) if row else None
+
+
+def claim_confirmed_code(code_id: int) -> bool:
+    """Помечает подтверждённый код использованным. True получает только один из параллельных запросов."""
+    with get_connection(immediate=True) as conn:
+        return conn.execute(
+            "UPDATE vk_codes SET status = 'done' WHERE id = ? AND status = 'confirmed'", (code_id,)
+        ).rowcount == 1
+
+
+def set_vk_code_status(code_id: int, status: str, reason: Optional[str] = None,
+                       vk_account_id: Optional[int] = None) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE vk_codes SET status = ?, reason = ?, vk_account_id = COALESCE(?, vk_account_id) WHERE id = ?",
+            (status, reason, vk_account_id, code_id),
+        )
 
 
 # ==================== ЛОГИН И ПАРОЛЬ ====================

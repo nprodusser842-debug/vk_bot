@@ -14,6 +14,7 @@ from urllib.parse import quote, urlparse
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 
 from db import database as db
+from handlers import linking
 from web import auth
 from web.service import MAX_TEXT_CHARS, WebChat
 
@@ -24,6 +25,9 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 _new_account_hits: Dict[str, Deque[float]] = defaultdict(deque)
 _new_account_lock = threading.Lock()
 _login_throttle = auth.LoginThrottle()
+_vk_start_hits: Dict[str, Deque[float]] = defaultdict(deque)
+settings = {"vk_group_id": None}  # заполняет main после запуска VK-бота: нужен для ссылки на сообщения сообщества
+VK_STARTS_PER_HOUR = 20
 
 
 def _may_create_account(ip: str) -> bool:
@@ -38,12 +42,26 @@ def _may_create_account(ip: str) -> bool:
         return True
 
 
+def _allow_vk_start(ip: str) -> bool:
+    now = time.monotonic()
+    with _new_account_lock:
+        hits = _vk_start_hits[ip]
+        while hits and now - hits[0] > 3600:
+            hits.popleft()
+        if len(hits) >= VK_STARTS_PER_HOUR:
+            return False
+        hits.append(now)
+        return True
+
+
 def create_app(
     chat: WebChat, secure_cookies: bool = False, invite_code: Optional[str] = None, allow_guests: bool = True,
+    allow_vk_login: bool = True,
 ) -> Flask:
     """
     invite_code — если задан, регистрация по логину требует этот код (чтобы чужие не заводили аккаунты).
     allow_guests=False — писать боту можно только после входа или регистрации.
+    allow_vk_login=False — вход и привязка через код из VK выключены.
     """
     app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
@@ -84,7 +102,7 @@ def create_app(
         return send_from_directory(STATIC_DIR, "index.html")
 
     def me_payload(user_id: Optional[int]) -> dict:
-        base = {"allow_guests": allow_guests, "invite_required": bool(invite_code)}
+        base = {"allow_guests": allow_guests, "invite_required": bool(invite_code), "vk_login_enabled": allow_vk_login}
         if user_id is None:
             return {**base, "authenticated": False, "guest": False, "login": None, "vk_linked": False}
         login = db.get_login(user_id)
@@ -112,7 +130,10 @@ def create_app(
     def register():
         body = json_body()
         login, password, invite = body.get("login"), body.get("password"), body.get("invite")
-        if invite_code and not (isinstance(invite, str) and hmac.compare_digest(invite.strip(), invite_code)):
+        session_user = current_user()
+        # Тому, кто уже вошёл через VK, код приглашения не нужен: он и так внутри
+        needs_invite = invite_code and not (session_user is not None and db.get_external_id(session_user, "vk"))
+        if needs_invite and not (isinstance(invite, str) and hmac.compare_digest(invite.strip(), invite_code)):
             return jsonify({"error": "bad_invite"}), 403
         error = auth.validate_login(login) or auth.validate_password(password, login if isinstance(login, str) else "")
         if error:
@@ -153,6 +174,52 @@ def create_app(
         _login_throttle.success(ip, login)
         start_session(cred["user_id"])
         return jsonify(me_payload(cred["user_id"]))
+
+    @app.post("/api/auth/vk/start")
+    def vk_start():
+        body = json_body()  # noqa: F841  (проверка Origin и типа запроса)
+        if not allow_vk_login:
+            abort(404)
+        if not _allow_vk_start(request.remote_addr or "?"):
+            abort(429)
+        user_id = current_user()
+        # Есть открытая сессия — привязываем VK к ней; нет — это вход в уже существующий аккаунт VK
+        issued = db.create_vk_code("link" if user_id is not None else "login", user_id)
+        group_id = settings.get("vk_group_id")
+        return jsonify({
+            "code": issued["code"], "poll_token": issued["poll_token"], "expires_in": db.CODE_TTL_SECONDS,
+            "kind": "link" if user_id is not None else "login",
+            "vk_url": f"https://vk.me/club{group_id}" if group_id else None,
+        })
+
+    @app.post("/api/auth/vk/status")
+    def vk_status():
+        body = json_body()
+        row = db.get_vk_code_by_poll(body.get("poll_token") if isinstance(body.get("poll_token"), str) else None)
+        if not row:
+            return jsonify({"status": "expired"})
+        if row["status"] in ("pending", "confirmed", "conflict") and row["expires_at"] <= time.time():
+            return jsonify({"status": "expired"})
+        if row["status"] == "confirmed" and row["kind"] == "login":
+            if db.claim_confirmed_code(row["id"]):
+                start_session(row["vk_account_id"])
+                return jsonify({"status": "done", "me": me_payload(row["vk_account_id"])})
+            return jsonify({"status": "pending"})  # параллельный запрос уже завершает вход
+        if row["status"] == "done":
+            return jsonify({"status": "done", "me": me_payload(current_user())})
+        if row["status"] == "failed":
+            return jsonify({"status": "failed", "reason": row["reason"] or "failed"})
+        return jsonify({"status": "conflict" if row["status"] == "conflict" else "pending"})
+
+    @app.post("/api/auth/vk/resolve")
+    def vk_resolve():
+        body = json_body()
+        token, keep = body.get("poll_token"), body.get("keep")
+        status, reason = linking.resolve_conflict(
+            token if isinstance(token, str) else "", current_user(), keep if isinstance(keep, str) else "")
+        if status != "done":
+            return jsonify({"status": "failed", "reason": reason}), 403 if reason == "forbidden" else 400
+        return jsonify({"status": "done", "me": me_payload(current_user())})
 
     @app.post("/api/auth/logout")
     def logout():

@@ -46,7 +46,50 @@
       <button id="authCancel" type="button" class="btn">Отмена</button>
     </div>
     <button id="authSwitch" type="button" class="link"></button>
+    <button id="authVk" type="button" class="btn vk" hidden>Войти через VK</button>
   </form>
+</dialog>
+
+<dialog id="accountDialog" aria-labelledby="accountTitle">
+  <div class="panel">
+    <h2 id="accountTitle">Аккаунт</h2>
+    <p class="row-line" id="accountLogin"></p>
+    <p class="row-line" id="accountVk"></p>
+    <div class="stack">
+      <button id="accountAddVk" type="button" class="btn vk" hidden>Привязать VK</button>
+      <button id="accountAddLogin" type="button" class="btn" hidden>Создать логин и пароль</button>
+      <button id="accountLogout" type="button" class="btn">Выйти</button>
+      <button id="accountClose" type="button" class="link">Закрыть</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="vkDialog" aria-labelledby="vkTitle">
+  <div class="panel">
+    <h2 id="vkTitle">Вход через VK</h2>
+    <div id="vkWaiting">
+      <p class="hint">Отправь этот код сообщением в VK — тому же боту-тренеру.</p>
+      <div class="code" id="vkCode" aria-live="polite">––––-––––</div>
+      <div class="stack">
+        <a id="vkOpen" class="btn vk center" target="_blank" rel="noopener" hidden>Открыть VK</a>
+        <button id="vkCopy" type="button" class="btn">Скопировать код</button>
+      </div>
+      <p class="hint" id="vkStatus">Жду подтверждения…</p>
+      <p class="hint warn">Никому не пересылай этот код и не отправляй боту коды, которые прислали тебе другие: так можно впустить постороннего в свой аккаунт.</p>
+    </div>
+    <div id="vkConflict" hidden>
+      <p>И в VK, и в веб-версии уже есть данные: программа, анкета или отчёты. Оставить можно только одни — другие будут <b>удалены безвозвратно</b>.</p>
+      <div class="stack">
+        <button id="vkKeepVk" type="button" class="btn">Оставить данные из VK</button>
+        <button id="vkKeepWeb" type="button" class="btn">Оставить данные из веба</button>
+      </div>
+    </div>
+    <p class="err" id="vkError" role="alert" hidden></p>
+    <div class="stack">
+      <button id="vkRetry" type="button" class="btn primary" hidden>Получить новый код</button>
+      <button id="vkCancel" type="button" class="btn">Отмена</button>
+    </div>
+  </div>
 </dialog>
 <script src="/static/app.js"></script>
 </body>

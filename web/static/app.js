@@ -11,6 +11,7 @@
 
   var accountBtn = document.getElementById("accountBtn");
   var dlg = document.getElementById("authDialog");
+  var dlg2 = document.getElementById("accountDialog");
   var authForm = document.getElementById("authForm");
   var authMode = "login";      // "login" | "register"
   var me = null;
@@ -221,24 +222,128 @@
     }).then(function () { el("authSubmit").disabled = false; });
   }
 
+  function isKnown() { return !!(me && me.authenticated && (me.login || me.vk_linked)); }
+
   function renderAccount() {
     accountBtn.hidden = false;
-    if (me && me.login) {
-      accountBtn.textContent = "Выйти (" + me.login + ")";
-    } else if (me && me.authenticated && me.vk_linked) {
-      accountBtn.textContent = "Создать логин";
-    } else {
-      accountBtn.textContent = "Войти / Регистрация";
-    }
+    accountBtn.textContent = isKnown() ? "👤 " + (me.login || "VK") : "Войти";
+    el("authVk").hidden = !(me && me.vk_login_enabled);
+  }
+
+  function openAccount() {
+    el("accountLogin").textContent = me.login ? "Логин: " + me.login : "Логин и пароль не заданы — вход только через VK.";
+    el("accountVk").textContent = me.vk_linked ? "VK: привязан ✓" : "VK: не привязан";
+    el("accountAddVk").hidden = me.vk_linked || !me.vk_login_enabled;
+    el("accountAddLogin").hidden = !!me.login;
+    dlg2.showModal();
   }
 
   accountBtn.addEventListener("click", function () {
-    if (me && me.login) {
-      api("/api/auth/logout", { method: "POST" }).then(function () { location.reload(); });
-    } else {
-      openAuth(me && me.authenticated && me.vk_linked ? "register" : "login");
-    }
+    if (isKnown()) openAccount(); else openAuth("login");
   });
+  el("accountClose").addEventListener("click", function () { dlg2.close(); });
+  el("accountLogout").addEventListener("click", function () {
+    api("/api/auth/logout", { method: "POST" }).then(function () { location.reload(); });
+  });
+  el("accountAddLogin").addEventListener("click", function () { dlg2.close(); openAuth("register"); });
+  el("accountAddVk").addEventListener("click", function () { dlg2.close(); startVk(); });
+  el("authVk").addEventListener("click", function () { dlg.close(); startVk(); });
+
+  // ---------- вход и привязка VK по коду ----------
+  var VK_ERRORS = {
+    web_has_other_vk: "К этому аккаунту уже привязан другой VK.",
+    vk_has_other_web: "Этот VK уже связан с другим логином. Выйди и войди под ним.",
+    no_conflict: "Выбор уже не нужен или код устарел. Получи новый код.",
+    expired: "Код истёк. Получи новый.",
+    forbidden: "Этот выбор можно сделать только в том браузере, где ты запрашивал код.",
+    failed: "Не получилось. Попробуй ещё раз с новым кодом."
+  };
+  var vkToken = null, vkTimer = null, vkTick = null, vkExpiresAt = 0;
+
+  function vkStop() { clearTimeout(vkTimer); clearInterval(vkTick); vkTimer = vkTick = null; }
+
+  function vkShow(state, message) {
+    el("vkWaiting").hidden = state !== "waiting";
+    el("vkConflict").hidden = state !== "conflict";
+    el("vkRetry").hidden = !(state === "failed");
+    el("vkError").hidden = !message;
+    el("vkError").textContent = message || "";
+  }
+
+  function startVk() {
+    vkStop();
+    vkShow("waiting");
+    el("vkCode").textContent = "––––-––––";
+    el("vkOpen").hidden = true;
+    el("vkStatus").textContent = "Получаю код…";
+    if (!el("vkDialog").open) el("vkDialog").showModal();
+    api("/api/auth/vk/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+      .then(function (r) {
+        if (r.status === 429) throw new Error("Слишком много попыток. Подожди немного.");
+        if (!r.ok) throw new Error("Вход через VK сейчас недоступен.");
+        return r.json();
+      })
+      .then(function (d) {
+        vkToken = d.poll_token;
+        vkExpiresAt = Date.now() + d.expires_in * 1000;
+        el("vkTitle").textContent = (d.kind === "link" && isKnown()) ? "Привязка VK" : "Вход через VK";
+        el("vkCode").textContent = d.code;
+        if (d.vk_url) { el("vkOpen").href = d.vk_url; el("vkOpen").hidden = false; }
+        vkTick = setInterval(vkUpdateLeft, 1000);
+        vkUpdateLeft();
+        vkPoll();
+      })
+      .catch(function (e) { vkShow("failed", e.message || "Не получилось."); });
+  }
+
+  function vkUpdateLeft() {
+    var left = Math.max(0, Math.round((vkExpiresAt - Date.now()) / 1000));
+    el("vkStatus").textContent = "Жду подтверждения… код действует ещё " + Math.floor(left / 60) + ":" + ("0" + (left % 60)).slice(-2);
+  }
+
+  function vkPoll() {
+    api("/api/auth/vk/status", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ poll_token: vkToken }) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.status === "done") { vkStop(); location.reload(); return; }
+        if (d.status === "conflict") { vkStop(); vkShow("conflict"); return; }
+        if (d.status === "failed") { vkStop(); vkShow("failed", VK_ERRORS[d.reason] || VK_ERRORS.failed); return; }
+        if (d.status === "expired") { vkStop(); vkShow("failed", VK_ERRORS.expired); return; }
+        vkTimer = setTimeout(vkPoll, 2000);
+      })
+      .catch(function () { vkTimer = setTimeout(vkPoll, 4000); });
+  }
+
+  function vkResolve(keep) {
+    var what = keep === "vk" ? "из веба" : "из VK";
+    if (!confirm("Данные " + what + " будут удалены безвозвратно. Продолжить?")) return;
+    api("/api/auth/vk/resolve", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ poll_token: vkToken, keep: keep }) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.status === "done") { location.reload(); return; }
+        vkShow("failed", VK_ERRORS[d.reason] || VK_ERRORS.failed);
+      })
+      .catch(function () { vkShow("conflict", "Нет связи с сервером."); });
+  }
+
+  el("vkKeepVk").addEventListener("click", function () { vkResolve("vk"); });
+  el("vkKeepWeb").addEventListener("click", function () { vkResolve("web"); });
+  el("vkRetry").addEventListener("click", startVk);
+  el("vkCancel").addEventListener("click", function () { vkStop(); el("vkDialog").close(); });
+  el("vkDialog").addEventListener("close", vkStop);
+  el("vkCopy").addEventListener("click", function () {
+    var text = el("vkCode").textContent;
+    var btn = el("vkCopy");
+    try {
+      navigator.clipboard.writeText(text).then(function () {
+        btn.textContent = "Скопировано ✓";
+        setTimeout(function () { btn.textContent = "Скопировать код"; }, 2000);
+      });
+    } catch (e) {}
+  });
+
   authForm.addEventListener("submit", submitAuth);
   el("authSwitch").addEventListener("click", function () { setAuthMode(authMode === "login" ? "register" : "login"); });
   el("authCancel").addEventListener("click", function () { dlg.close(); });

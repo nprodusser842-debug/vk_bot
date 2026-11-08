@@ -19,7 +19,14 @@ body { background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, -ap
 .btn.small { padding: 5px 11px; font-size: 14px; border-radius: 10px; }
 dialog { border: 1px solid var(--line); border-radius: 16px; padding: 0; background: var(--panel); color: var(--text); width: min(92vw, 380px); }
 dialog::backdrop { background: rgba(0, 0, 0, .45); }
-dialog form { padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+dialog form, dialog .panel { padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+dialog .stack { display: flex; flex-direction: column; gap: 8px; }
+dialog p { margin: 0; }
+.row-line { color: var(--muted); font-size: 15px; }
+.btn.vk { background: #0077ff; color: #fff; border-color: transparent; }
+.btn.center { text-align: center; text-decoration: none; }
+.code { font: 600 32px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .08em; text-align: center; padding: 14px 8px; border-radius: 12px; background: var(--bg); border: 1px dashed var(--line); user-select: all; }
+.hint.warn { color: var(--neg); }
 dialog h2 { margin: 0; font-size: 20px; }
 dialog label { display: flex; flex-direction: column; gap: 5px; font-size: 14px; color: var(--muted); }
 dialog input { font: inherit; font-size: 16px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; outline: none; }

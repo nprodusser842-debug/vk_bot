@@ -39,7 +39,7 @@ from vk_api.utils import get_random_id
 
 from core import refresh, reminders
 from db import database as db
-from handlers import lifecycle, router
+from handlers import lifecycle, linking, router
 
 log = logging.getLogger("trainer-bot")
 
@@ -274,8 +274,37 @@ class Bot:
         if verdict == "warn":
             self.send(user_id, "Слишком много сообщений подряд. Подожди минуту и продолжим.")
             return
+        # Служебные сообщения про веб-версию (код привязки, /web, /web_logout) не попадают ни в историю, ни в тренера
+        service_reply = self._web_service_reply(vk_id, user_id, text)
+        if service_reply is not None:
+            return
         self._remember(user_id, "in", text)
         self.executor.submit(self.process, user_id, text)
+
+    def _say_vk(self, vk_id: int, text: str) -> None:
+        """Ответ напрямую человеку в VK (без записи в историю: аккаунт после привязки может поменяться)."""
+        self._send_one(vk_id, {"user_id": vk_id, "random_id": get_random_id(), "message": text})
+
+    def _web_service_reply(self, vk_id: int, user_id: int, text: str) -> Optional[bool]:
+        """Если сообщение относится к входу в веб — обрабатывает его в фоне и возвращает True, иначе None."""
+        code = linking.extract_code(text)
+        if code is not None:
+            def handle():
+                try:
+                    self._say_vk(vk_id, linking.confirm_code(code, vk_id))
+                except Exception:
+                    log.exception("Не удалось обработать код привязки от VK %s", vk_id)
+                    self._say_vk(vk_id, linking.TEXT_FAILED)
+            self.executor.submit(handle)
+            return True
+        low = text.strip().lower()
+        if linking.is_web_command(low):
+            self.executor.submit(self._say_vk, vk_id, linking.web_help_text())
+            return True
+        if low == "/web_logout":
+            self.executor.submit(lambda: self._say_vk(vk_id, linking.logout_web(user_id)))
+            return True
+        return None
 
     # ---------- напоминания ----------
 
@@ -369,6 +398,8 @@ class Bot:
         log.info("Бот запущен (часовой пояс: %s, потоков: %s)", TZ.key, WORKERS)
         threading.Thread(target=self._reminder_loop, name="reminders", daemon=True).start()
         group_id = self._resolve_group_id()
+        if group_id and "web.app" in sys.modules:
+            sys.modules["web.app"].settings["vk_group_id"] = group_id  # сайт покажет ссылку на сообщения сообщества
         while True:
             try:
                 if group_id and not self._legacy_longpoll:
@@ -393,6 +424,7 @@ def start_web_server(port: int) -> None:
         WebChat(TZ, WORKERS), secure_cookies=secure,
         invite_code=os.getenv("WEB_INVITE_CODE", "").strip() or None,
         allow_guests=os.getenv("WEB_ALLOW_GUESTS", "1").strip().lower() not in ("0", "false", "no"),
+        allow_vk_login=os.getenv("WEB_VK_LOGIN", "1").strip().lower() not in ("0", "false", "no"),
     )
 
     def serve() -> None:
