@@ -136,10 +136,23 @@ class Bot:
             log.error("VK не принял сообщение для %s (код %s): %s", user_id, code, exc)
             return False
 
+    @staticmethod
+    def _vk_id(user_id: int) -> Optional[int]:
+        """VK ID, которому нужно писать для этого аккаунта; None — у аккаунта нет привязанного VK (веб-аккаунт)."""
+        external = db.get_external_id(user_id, "vk")
+        if external and external.isdigit():
+            return int(external)
+        # Запись о привязке ещё не создана, но ID меньше границы веб-аккаунтов — это и есть VK ID (старые пользователи)
+        return user_id if 0 < user_id < db.WEB_ID_START and external is None else None
+
     def send(self, user_id: int, text: str, keyboard=None) -> None:
+        vk_id = self._vk_id(user_id)
+        if vk_id is None:
+            log.debug("У аккаунта %s нет привязанного VK — сообщение в VK не отправляю", user_id)
+            return
         parts = split_message(text)
         for i, part in enumerate(parts):
-            params = {"user_id": user_id, "random_id": get_random_id(), "message": part}
+            params = {"user_id": vk_id, "random_id": get_random_id(), "message": part}
             if keyboard and i == len(parts) - 1:
                 params["keyboard"] = keyboard
             if not self._send_one(user_id, params):
@@ -151,6 +164,10 @@ class Bot:
         Если права нет (ошибка 15) или VK отказал по другой причине, пользователь получает короткое
         уведомление, а в лог уходит понятная подсказка без длинного трейсбека.
         """
+        vk_id = self._vk_id(user_id)
+        if vk_id is None:
+            log.debug("У аккаунта %s нет привязанного VK — документ в VK не отправляю", user_id)
+            return
         if self._docs_denied:
             self.send(user_id, DOCS_UNAVAILABLE_TEXT)
             return
@@ -159,9 +176,9 @@ class Bot:
             path = os.path.join(tmp_dir, "plan.docx")  # ASCII-имя на диске; красивое название уходит в title
             with open(path, "wb") as f:
                 f.write(data)
-            attachment = self._upload_document(user_id, path, filename)
+            attachment = self._upload_document(vk_id, path, filename)
             self._send_one(user_id, {
-                "user_id": user_id, "random_id": get_random_id(),
+                "user_id": vk_id, "random_id": get_random_id(),
                 "message": "📎 План в Word", "attachment": attachment,
             })
         except vk_api.exceptions.ApiError as exc:
@@ -226,7 +243,8 @@ class Bot:
                 except Exception:
                     log.exception("Не удалось отправить сообщение об ошибке пользователю %s", user_id)
 
-    def on_message(self, user_id: int, text: str) -> None:
+    def on_message(self, vk_id: int, text: str) -> None:
+        user_id = db.resolve_vk_account(vk_id)  # внутренний ID аккаунта (у VK-пользователей совпадает с VK ID)
         # Long Poll может отдавать переводы строк как <br> и HTML-сущности
         text = html.unescape(text.replace("<br>", "\n"))
         log.info("Входящее сообщение от %s (%d символов)", user_id, len(text))  # без текста: личные данные

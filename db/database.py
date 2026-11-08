@@ -18,6 +18,11 @@ DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fitness_bot.
 VALID_SOURCE_TYPES = {"custom", "ai_generated"}
 _LOCATIONS = ("gym", "home", "street")  # места тренировок (см. core.locations)
 
+# Внутренние ID аккаунтов. У старых VK-пользователей ID совпадает с VK ID (он всегда меньше этой границы),
+# новые аккаунты без VK получают ID от WEB_ID_START — пересечься с VK ID они не могут.
+WEB_ID_START = 10_000_000_000
+PROVIDERS = ("vk", "web")  # откуда пришёл человек: VK или веб (логин/пароль)
+
 
 @contextmanager
 def get_connection(immediate: bool = False):
@@ -246,6 +251,26 @@ def init_db():
         );
         """)
 
+        # 9. Внешние идентификаторы аккаунта (VK ID и т. п.). users.user_id — внутренний ID аккаунта,
+        #    а «кто это в VK» хранится здесь, поэтому один аккаунт можно открыть и в VK, и в вебе.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS identities (
+            provider TEXT NOT NULL,                -- 'vk'
+            external_id TEXT NOT NULL,             -- для VK: числовой ID пользователя
+            user_id INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (provider, external_id),
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_identities_user ON identities(user_id, provider)")
+        # Все уже существующие пользователи пришли из VK: их внутренний ID равен VK ID
+        cursor.execute(
+            "INSERT OR IGNORE INTO identities (provider, external_id, user_id) "
+            "SELECT 'vk', CAST(user_id AS TEXT), user_id FROM users WHERE user_id < ?",
+            (WEB_ID_START,),
+        )
+
         # --- Миграция старых баз: добавляем недостающие колонки ---
         _ensure_column(cursor, "profiles", "sex", "TEXT")
         _ensure_column(cursor, "profiles", "days_per_week", "INTEGER")
@@ -332,6 +357,74 @@ def get_or_create_user(user_id: int) -> Dict[str, Any]:
         user_dict = dict(row)
         user_dict["fsm_draft"] = _loads(user_dict["fsm_draft"], {})
         return user_dict
+
+
+# ==================== АККАУНТЫ И ВНЕШНИЕ ИДЕНТИФИКАТОРЫ ====================
+
+def create_account() -> int:
+    """Создаёт пустой аккаунт без VK (для веба) и возвращает его внутренний ID (от WEB_ID_START)."""
+    with get_connection(immediate=True) as conn:
+        row = conn.execute("SELECT MAX(user_id) FROM users WHERE user_id >= ?", (WEB_ID_START,)).fetchone()
+        new_id = (row[0] + 1) if row and row[0] is not None else WEB_ID_START
+        conn.execute(
+            "INSERT INTO users (user_id, fsm_state, fsm_draft, is_active) VALUES (?, 'NEW', '{}', 0)", (new_id,)
+        )
+        return new_id
+
+
+def resolve_vk_account(vk_id: int) -> int:
+    """
+    Внутренний ID аккаунта по VK ID; для нового человека создаёт аккаунт и привязывает к нему VK.
+    У аккаунта, созданного через VK, внутренний ID равен VK ID (так же, как было до появления веба).
+    """
+    with get_connection(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT user_id FROM identities WHERE provider = 'vk' AND external_id = ?", (str(vk_id),)
+        ).fetchone()
+        if row:
+            return row["user_id"]
+        conn.execute(
+            "INSERT OR IGNORE INTO users (user_id, fsm_state, fsm_draft, is_active) "
+            "VALUES (?, 'NEW', '{}', 0)", (vk_id,),
+        )
+        conn.execute(
+            "INSERT INTO identities (provider, external_id, user_id) VALUES ('vk', ?, ?)", (str(vk_id), vk_id)
+        )
+        return vk_id
+
+
+def get_external_id(user_id: int, provider: str) -> Optional[str]:
+    """Внешний ID аккаунта у провайдера (для VK — тот, кому писать сообщения) или None, если не привязан."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT external_id FROM identities WHERE user_id = ? AND provider = ?", (user_id, provider)
+        ).fetchone()
+        return row["external_id"] if row else None
+
+
+def link_identity(user_id: int, provider: str, external_id: str) -> bool:
+    """
+    Привязывает внешний ID к аккаунту. False — если он уже принадлежит другому аккаунту
+    или у этого аккаунта уже привязан другой ID того же провайдера. Повторная привязка того же — True.
+    """
+    external_id = str(external_id)
+    with get_connection(immediate=True) as conn:
+        owner = conn.execute(
+            "SELECT user_id FROM identities WHERE provider = ? AND external_id = ?", (provider, external_id)
+        ).fetchone()
+        if owner:
+            return owner["user_id"] == user_id
+        if conn.execute(
+            "SELECT 1 FROM identities WHERE user_id = ? AND provider = ?", (user_id, provider)
+        ).fetchone():
+            return False
+        if not conn.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,)).fetchone():
+            return False
+        conn.execute(
+            "INSERT INTO identities (provider, external_id, user_id) VALUES (?, ?, ?)",
+            (provider, external_id, user_id),
+        )
+        return True
 
 
 def update_fsm_state(user_id: int, new_state: str, draft_update: Optional[Dict[str, Any]] = None) -> bool:
