@@ -8,7 +8,7 @@
 import datetime
 import logging
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional
 
 from core import progress
 from db import database as db
@@ -96,11 +96,14 @@ def snooze(user_id: int, today: datetime.date, days: int) -> None:
     db.update_profile_fields(user_id, {"refresh_next_offer": (today + datetime.timedelta(days=days)).isoformat()})
 
 
-def send_refresh_offers(now: datetime.datetime, send: Callable[..., None], keyboard: Optional[Any] = None) -> int:
+def send_refresh_offers(now: datetime.datetime, send: Callable[..., None], keyboard: Optional[Any] = None,
+                        users: Optional[Collection[int]] = None) -> int:
     """Вызывать раз в день в OFFER_HOUR: предлагает обновление тем, кому оно уже нужно. Возвращает число предложений."""
     today = now.date()
     sent = 0
     for user_id in db.get_refresh_candidates(today.isoformat()):
+        if users is not None and user_id not in users:
+            continue
         status = refresh_status(user_id, today)
         if status is None:
             continue

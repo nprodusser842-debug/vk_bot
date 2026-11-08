@@ -10,7 +10,7 @@
 import datetime
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 from core import coach, generator, llm, progress, refresh
 from core.ui import Color, Keyboard
@@ -470,10 +470,12 @@ def handle_pending(user_id: int, text: str, user: Dict[str, Any], now: datetime.
 # Тренировка без отчёта: утром спрашиваем, где отчёт, к вечеру считаем пропуском и присылаем план на следующую
 # ======================================================================
 
-def send_missed_checks(now: datetime.datetime, send) -> int:
+def send_missed_checks(now: datetime.datetime, send, users: Optional[Collection[int]] = None) -> int:
     """Утром: если вчера была тренировка по расписанию, а отчёта нет, спрашивает, где отчёт. send(user_id, text)."""
     today, sent = now.date().isoformat(), 0
     for user_id in db.get_reminder_users():
+        if users is not None and user_id not in users:
+            continue
         try:
             text = coach.missed_check_text(user_id, now)
             if text and db.claim_reminder(user_id, today, "missed_check"):
@@ -484,13 +486,15 @@ def send_missed_checks(now: datetime.datetime, send) -> int:
     return sent
 
 
-def resolve_missed_workouts(now: datetime.datetime, send, send_file) -> int:
+def resolve_missed_workouts(now: datetime.datetime, send, send_file, users: Optional[Collection[int]] = None) -> int:
     """
     Вечером: тренировки без отчёта и без ответа считаются пропущенными, атлету уходит план на следующую.
     send(user_id, text), send_file(user_id, filename, data). Вызывать до вечерних напоминаний: они берут день из цикла.
     """
     router, sent = _router(), 0
     for user_id in db.get_reminder_users():
+        if users is not None and user_id not in users:
+            continue
         try:
             docs_out: list = []
             text = coach.auto_skip_unreported(user_id, now, docs_out)

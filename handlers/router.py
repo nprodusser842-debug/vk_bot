@@ -13,7 +13,9 @@ import time
 from collections import deque
 from typing import Callable, Deque, Dict, Optional, Tuple
 
-from core import coach, docs, generator, llm, technique, variants
+from zoneinfo import ZoneInfo
+
+from core import coach, docs, generator, llm, reminders, technique, tzutil, variants
 from db import database as db
 from handlers import changes, lifecycle, onboarding
 
@@ -54,6 +56,7 @@ HELP_TEXT = (
     "/schedule — изменить дни и длительность тренировок\n"
     "/reminders_off — выключить напоминания о тренировках\n"
     "/reminders_on — включить напоминания о тренировках обратно\n"
+    "/timezone — часовой пояс для напоминаний (например, /timezone Екатеринбург)\n"
     "/web — как открыть веб-версию; /web_logout — закрыть все входы с сайта\n"
     "/help — эта подсказка"
 )
@@ -385,6 +388,26 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
         send(HELP_TEXT)
 
 
+def _timezone_command(user_id: int, arg: str, now: datetime.datetime, send: Send) -> None:
+    """/timezone — показать пояс; /timezone <пояс> — сменить (по нему считаются «сегодня» и время напоминаний)."""
+    if not arg:
+        name = getattr(now.tzinfo, "key", None) or str(now.tzinfo)
+        send(
+            f"Сейчас у тебя часовой пояс {name}, по моим часам {now:%H:%M}.\n"
+            f"Напоминания приходят вечером в {reminders.EVENING_HOUR}:00 и утром в {reminders.MORNING_HOUR}:00 "
+            "по твоему времени.\n\nЧтобы поменять: /timezone Екатеринбург, /timezone +5 или /timezone Asia/Omsk"
+        )
+        return
+    name = tzutil.parse_timezone(arg)
+    if not name:
+        send("Не понял часовой пояс. Напиши город («Новосибирск»), смещение от UTC («+7», «МСК+2») "
+             "или название вроде Asia/Omsk.")
+        return
+    db.set_user_timezone(user_id, name)
+    send(f"Готово: часовой пояс {name}, у тебя сейчас {datetime.datetime.now(ZoneInfo(name)):%H:%M}. "
+         "Напоминания теперь приходят по этому времени.")
+
+
 def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     """Обрабатывает одно входящее сообщение. now — время в часовом поясе бота; send_file — отправка Word-файла."""
     text = (text or "").strip()
@@ -394,6 +417,11 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
         db.reset_fsm(user_id)
         send("Анкета сброшена, начинаем заново. Твоя текущая программа сохранится, пока ты не выберешь новую.")
         _onboarding(user_id, "", db.get_or_create_user(user_id), now, send, send_file)
+        return
+
+    if low == "/timezone" or low.startswith("/timezone "):
+        db.get_or_create_user(user_id)
+        _timezone_command(user_id, text[len("/timezone"):].strip(), now, send)
         return
 
     user = db.get_or_create_user(user_id)

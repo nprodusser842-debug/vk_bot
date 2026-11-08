@@ -332,6 +332,7 @@ def init_db():
         """)
 
         # --- Миграция старых баз: добавляем недостающие колонки ---
+        _ensure_column(cursor, "users", "timezone", "TEXT")  # IANA-имя пояса человека; NULL — пояс бота (BOT_TIMEZONE)
         _ensure_column(cursor, "profiles", "sex", "TEXT")
         _ensure_column(cursor, "profiles", "days_per_week", "INTEGER")
         _ensure_column(cursor, "profiles", "session_minutes", "INTEGER")
@@ -487,6 +488,17 @@ def link_identity(user_id: int, provider: str, external_id: str) -> bool:
         return True
 
 
+MESSAGE_RETENTION_DAYS = 180
+
+
+def prune_messages(days: int = MESSAGE_RETENTION_DAYS) -> int:
+    """Удаляет из истории переписки сообщения старше days дней (вместе с Word-файлами). Возвращает их число."""
+    with get_connection() as conn:
+        return conn.execute(
+            "DELETE FROM messages WHERE created_at < datetime('now', ?)", (f"-{int(days)} days",)
+        ).rowcount
+
+
 # ==================== ВЕБ-СЕССИИ ====================
 
 SESSION_DAYS = 90
@@ -633,6 +645,40 @@ def set_vk_code_status(code_id: int, status: str, reason: Optional[str] = None,
             "UPDATE vk_codes SET status = ?, reason = ?, vk_account_id = COALESCE(?, vk_account_id) WHERE id = ?",
             (status, reason, vk_account_id, code_id),
         )
+
+
+# ==================== ЧАСОВОЙ ПОЯС ====================
+
+def get_user_timezone(user_id: int) -> Optional[str]:
+    """IANA-имя часового пояса аккаунта или None, если не задан (тогда действует пояс бота)."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT timezone FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    return row["timezone"] if row and row["timezone"] else None
+
+
+def set_user_timezone(user_id: int, tz_name: Optional[str]) -> bool:
+    """Сохраняет пояс аккаунта (имя уже проверено вызывающим кодом). False — аккаунта нет."""
+    with get_connection() as conn:
+        return conn.execute("UPDATE users SET timezone = ? WHERE user_id = ?", (tz_name, user_id)).rowcount == 1
+
+
+def get_used_timezones() -> List[str]:
+    """Все явно заданные пояса пользователей (без повторов)."""
+    with get_connection() as conn:
+        rows = conn.execute("SELECT DISTINCT timezone FROM users WHERE timezone IS NOT NULL").fetchall()
+    return [r["timezone"] for r in rows]
+
+
+def get_user_ids_in_timezone(tz_name: str, default_name: str) -> set:
+    """Аккаунты с этим поясом; для пояса бота сюда же входят те, у кого пояс не задан."""
+    with get_connection() as conn:
+        if tz_name == default_name:
+            rows = conn.execute(
+                "SELECT user_id FROM users WHERE timezone IS NULL OR timezone = ?", (tz_name,)
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT user_id FROM users WHERE timezone = ?", (tz_name,)).fetchall()
+    return {r["user_id"] for r in rows}
 
 
 # ==================== ЛОГИН И ПАРОЛЬ ====================

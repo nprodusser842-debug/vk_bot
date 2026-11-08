@@ -16,6 +16,10 @@
   var authMode = "login";      // "login" | "register"
   var me = null;
 
+  var BASE_TITLE = document.title;
+  var unread = 0;
+  var loaded = false;        // первая загрузка истории прошла: дальше новые сообщения считаются «свежими»
+
   var lastId = 0;
   var waiting = false;       // отправили сообщение и ждём ответ бота
   var waitingSince = 0;
@@ -39,6 +43,20 @@
     var d = new Date(s.replace(" ", "T") + "Z");
     return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
+
+  function notifyIncoming(msgs) {
+    if (!document.hidden) return;                      // страницу и так видно
+    unread += msgs.length;
+    document.title = "(" + unread + ") " + BASE_TITLE;
+    if ("Notification" in window && Notification.permission === "granted") {
+      try {
+        var last = msgs[msgs.length - 1];
+        new Notification("AI-тренер", { body: (last.text || "").slice(0, 140), tag: "trainer-msg" });
+      } catch (e) {}
+    }
+  }
+
+  function clearUnread() { unread = 0; document.title = BASE_TITLE; }
 
   function nearBottom() {
     return log.scrollHeight - log.scrollTop - log.clientHeight < 120;
@@ -106,13 +124,16 @@
     api("/api/messages?after=" + lastId).then(function (r) { return r.json(); }).then(function (data) {
       var fresh = data.messages || [];
       if (fresh.length) {
+        var incoming = [];
         fresh.forEach(function (m) {
           all.push(m);
           lastId = Math.max(lastId, m.id);
-          if (m.direction === "out") waiting = false;
+          if (m.direction === "out") { waiting = false; incoming.push(m); }
         });
         render();
+        if (loaded && incoming.length) notifyIncoming(incoming);
       }
+      loaded = true;
       statusEl.textContent = "";
       startBox.hidden = all.length > 0;   // пустая история — показываем «Начать»
     }).catch(function () {
@@ -163,7 +184,7 @@
     if (e.key === "Enter" && !e.shiftKey && !touch) { e.preventDefault(); send(input.value); }
   });
   document.getElementById("startBtn").addEventListener("click", function () { send("Привет"); });
-  document.addEventListener("visibilitychange", function () { if (!document.hidden) poll(); });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) { clearUnread(); poll(); } });
 
   // ---------- вход и регистрация ----------
   var ERRORS = {
@@ -235,8 +256,45 @@
     el("accountVk").textContent = me.vk_linked ? "VK: привязан ✓" : "VK: не привязан";
     el("accountAddVk").hidden = me.vk_linked || !me.vk_login_enabled;
     el("accountAddLogin").hidden = !!me.login;
+    el("accountTz").textContent = "Часовой пояс: " + me.timezone + (me.timezone_set ? "" : " (по умолчанию)");
+    var browserTz = detectTz();
+    var differs = browserTz && browserTz !== me.timezone;
+    el("accountSetTz").hidden = !(differs || !me.timezone_set);
+    if (!el("accountSetTz").hidden) el("accountSetTz").textContent = "Использовать пояс браузера (" + browserTz + ")";
+    renderNotify();
     dlg2.showModal();
   }
+
+  function detectTz() {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) { return ""; }
+  }
+
+  function saveTz(name) {
+    return api("/api/timezone", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ timezone: name }) })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) { if (d) me = d; return d; });
+  }
+
+  function renderNotify() {
+    var supported = "Notification" in window;
+    var perm = supported ? Notification.permission : "unsupported";
+    el("accountNotify").textContent = perm === "granted" ? "Уведомления в браузере: включены ✓ (пока вкладка открыта)"
+      : perm === "denied" ? "Уведомления заблокированы в настройках браузера."
+      : perm === "default" ? "Уведомления в браузере: выключены"
+      : "Этот браузер не поддерживает уведомления.";
+    el("accountEnableNotify").hidden = perm !== "default";
+  }
+
+  el("accountSetTz").addEventListener("click", function () {
+    saveTz(detectTz()).then(function (d) {
+      if (d) openAccountRefresh(); else showToast("Не удалось сохранить пояс.");
+    });
+  });
+  el("accountEnableNotify").addEventListener("click", function () {
+    try { Notification.requestPermission().then(renderNotify); } catch (e) { renderNotify(); }
+  });
+  function openAccountRefresh() { dlg2.close(); openAccount(); }
 
   accountBtn.addEventListener("click", function () {
     if (isKnown()) openAccount(); else openAuth("login");
@@ -353,6 +411,7 @@
       me = data;
       renderAccount();
       if (!me.authenticated) openAuth("login");   // гостевой режим выключен — сначала вход
+      else if (!me.timezone_set && detectTz()) saveTz(detectTz());   // первый заход: берём пояс из браузера
       poll();
     }).catch(function () { poll(); });
   }

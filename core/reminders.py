@@ -13,7 +13,7 @@
 import datetime
 import logging
 import os
-from typing import Callable, Optional
+from typing import Callable, Collection, Optional
 
 from core import coach, variants
 from db import database as db
@@ -80,10 +80,13 @@ def build_morning_text(user_id: int, weekday: int, today: Optional[datetime.date
     )
 
 
-def _send_for_weekday(kind: str, weekday: int, local_date: str, build_text: Callable[[int], str], send: Send) -> int:
+def _send_for_weekday(kind: str, weekday: int, local_date: str, build_text: Callable[[int], str], send: Send,
+                      users: Optional[Collection[int]] = None) -> int:
     """Рассылает напоминания вида kind всем, у кого на weekday (0=Пн..6=Вс) стоит тренировка."""
     sent = 0
     for user_id in db.get_users_for_reminder(weekday):
+        if users is not None and user_id not in users:
+            continue  # рассылка идёт по часовым поясам: этот человек в другой группе
         if not db.get_active_program(user_id):
             continue  # анкета пройдена, но программы нет — напоминать не о чем
         if kind == "morning" and db.has_submitted_on(user_id, local_date):
@@ -99,15 +102,15 @@ def _send_for_weekday(kind: str, weekday: int, local_date: str, build_text: Call
     return sent
 
 
-def send_evening_reminders(now: datetime.datetime, send: Send) -> int:
+def send_evening_reminders(now: datetime.datetime, send: Send, users: Optional[Collection[int]] = None) -> int:
     """Вызывать вечером: предупреждает о тренировке, которая стоит на ЗАВТРА."""
     today = now.date().isoformat()
     tomorrow_wd = (now + datetime.timedelta(days=1)).weekday()
-    return _send_for_weekday("evening", tomorrow_wd, today, lambda uid: build_evening_text(uid, tomorrow_wd, today), send)
+    return _send_for_weekday("evening", tomorrow_wd, today, lambda uid: build_evening_text(uid, tomorrow_wd, today), send, users)
 
 
-def send_morning_reminders(now: datetime.datetime, send: Send) -> int:
+def send_morning_reminders(now: datetime.datetime, send: Send, users: Optional[Collection[int]] = None) -> int:
     """Вызывать утром: предупреждает о тренировке СЕГОДНЯ."""
     weekday = now.weekday()
     return _send_for_weekday(
-        "morning", weekday, now.date().isoformat(), lambda uid: build_morning_text(uid, weekday, now.date()), send)
+        "morning", weekday, now.date().isoformat(), lambda uid: build_morning_text(uid, weekday, now.date()), send, users)

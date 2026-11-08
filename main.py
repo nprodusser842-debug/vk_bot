@@ -37,7 +37,7 @@ import vk_api
 from vk_api.longpoll import VkEventType, VkLongPoll
 from vk_api.utils import get_random_id
 
-from core import refresh, reminders
+from core import refresh, reminders, tzutil
 from db import database as db
 from handlers import lifecycle, linking, router
 
@@ -252,7 +252,7 @@ class Bot:
         with self._user_lock(user_id):
             try:
                 router.handle_message(
-                    user_id, text, datetime.datetime.now(TZ),
+                    user_id, text, tzutil.now_for(user_id, TZ),
                     lambda msg, keyboard=None: self.send(user_id, msg, keyboard),
                     lambda filename, data: self.send_document(user_id, filename, data),
                 )
@@ -310,39 +310,63 @@ class Bot:
 
     def _reminder_loop(self) -> None:
         """
-        Раз в REMINDER_CHECK_INTERVAL секунд проверяет, не настал ли час рассылки напоминаний.
+        Раз в REMINDER_CHECK_INTERVAL секунд проверяет, не настал ли час рассылки напоминаний — отдельно для каждого
+        часового пояса, который есть у пользователей (у кого пояс не задан — пояс бота).
         Дедупликация — на уровне БД (db.claim_reminder), поэтому неточное попадание в час
         (или повторный запуск бота) не приводит к повторной отправке.
         """
-        sent_hours_today: set = set()
-        last_date = None
+        sent_by_zone: dict = {}
         while not self._stop_event.is_set():
             try:
-                now = datetime.datetime.now(TZ)
-                if last_date != now.date():
-                    last_date, sent_hours_today = now.date(), set()
-                self._reminder_tick(now, sent_hours_today)
+                self._reminder_round(sent_by_zone)
             except Exception:
                 log.exception("Ошибка в цикле напоминаний")
             self._stop_event.wait(REMINDER_CHECK_INTERVAL)
 
-    def _reminder_tick(self, now: datetime.datetime, sent_hours_today: set) -> None:
-        """Одна проверка по расписанию рассылок: вечернее и утреннее напоминания, предложение обновить программу."""
+    def _reminder_round(self, sent_by_zone: dict) -> None:
+        """Один обход: для каждого пояса — своё «сейчас» и свой список людей."""
+        used = db.get_used_timezones()
+        broken = [name for name in used if not tzutil.is_valid(name)]   # повреждённый пояс = пояс бота
+        for name in {TZ.key, *(n for n in used if n not in broken)}:
+            now = datetime.datetime.now(ZoneInfo(name))
+            last_date, sent = sent_by_zone.get(name, (None, set()))
+            if last_date != now.date():
+                last_date, sent = now.date(), set()
+            sent_by_zone[name] = (last_date, sent)
+            users = db.get_user_ids_in_timezone(name, TZ.key)
+            if name == TZ.key:
+                for bad in broken:
+                    users |= db.get_user_ids_in_timezone(bad, TZ.key)
+            if users:
+                self._reminder_tick(now, sent, users)
+        today = datetime.datetime.now(TZ).date()
+        if getattr(self, "_last_prune", None) != today:
+            self._last_prune = today
+            removed = db.prune_messages()
+            if removed:
+                log.info("Из истории переписки удалено старых сообщений: %d", removed)
+
+    def _reminder_tick(self, now: datetime.datetime, sent_hours_today: set, users=None) -> None:
+        """
+        Одна проверка по расписанию рассылок: вечернее и утреннее напоминания, предложение обновить программу.
+        users — кому рассылать (люди одного часового пояса, now — время в этом поясе); None — всем.
+        """
+        only = {} if users is None else {"users": users}
         if now.hour == reminders.EVENING_HOUR and "evening" not in sent_hours_today:
             # сначала разбираем тренировки без отчёта: вечернее напоминание берёт день из цикла, который они двигают
-            count = lifecycle.resolve_missed_workouts(now, self.send, self.send_document)
+            count = lifecycle.resolve_missed_workouts(now, self.send, self.send_document, **only)
             log.info("Пропущенные тренировки засчитаны: %d", count)
-            count = reminders.send_evening_reminders(now, self.send)
+            count = reminders.send_evening_reminders(now, self.send, **only)
             log.info("Вечерние напоминания отправлены: %d", count)
             sent_hours_today.add("evening")
         if now.hour == reminders.MORNING_HOUR and "morning" not in sent_hours_today:
-            count = lifecycle.send_missed_checks(now, self.send)
+            count = lifecycle.send_missed_checks(now, self.send, **only)
             log.info("Вопросы про отчёт отправлены: %d", count)
-            count = reminders.send_morning_reminders(now, self.send)
+            count = reminders.send_morning_reminders(now, self.send, **only)
             log.info("Утренние напоминания отправлены: %d", count)
             sent_hours_today.add("morning")
         if now.hour == refresh.OFFER_HOUR and "refresh" not in sent_hours_today:
-            count = refresh.send_refresh_offers(now, self.send, lifecycle.refresh_offer_keyboard())
+            count = refresh.send_refresh_offers(now, self.send, lifecycle.refresh_offer_keyboard(), **only)
             log.info("Предложения обновить программу отправлены: %d", count)
             sent_hours_today.add("refresh")
 

@@ -13,6 +13,7 @@ from urllib.parse import quote, urlparse
 
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 
+from core import tzutil
 from db import database as db
 from handlers import linking
 from web import auth
@@ -107,8 +108,10 @@ def create_app(
             return {**base, "authenticated": False, "guest": False, "login": None, "vk_linked": False}
         login = db.get_login(user_id)
         vk_linked = db.get_external_id(user_id, "vk") is not None
+        tz_name = db.get_user_timezone(user_id)
         return {**base, "authenticated": True, "guest": login is None and not vk_linked,
-                "login": login, "vk_linked": vk_linked}
+                "login": login, "vk_linked": vk_linked,
+                "timezone": tz_name or chat.tz.key, "timezone_set": tz_name is not None}
 
     @app.get("/api/me")
     def me():
@@ -125,6 +128,19 @@ def create_app(
         """Новая сессия на вход/регистрацию; прежняя закрывается (токен каждый раз новый)."""
         db.delete_session(request.cookies.get(COOKIE_NAME))
         g.new_token = db.create_session(user_id)
+
+    @app.post("/api/timezone")
+    def set_timezone():
+        body = json_body()
+        user_id = current_user()
+        if user_id is None:
+            return jsonify({"error": "login_required"}), 401
+        raw = body.get("timezone")
+        name = tzutil.parse_timezone(raw) if isinstance(raw, str) else None
+        if not name:
+            return jsonify({"error": "bad_timezone"}), 400
+        db.set_user_timezone(user_id, name)
+        return jsonify(me_payload(user_id))
 
     @app.post("/api/auth/register")
     def register():

@@ -4,12 +4,12 @@
 Замок аккаунта и лимит сообщений общие с VK-каналом (см. handlers.router).
 """
 
-import datetime
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from core import tzutil
 from db import database as db
 from handlers import router
 
@@ -48,7 +48,7 @@ class WebChat:
 
         with router.user_lock(user_id):
             try:
-                router.handle_message(user_id, text, datetime.datetime.now(self.tz), send, send_file)
+                router.handle_message(user_id, text, tzutil.now_for(user_id, self.tz), send, send_file)
             except Exception:
                 log.exception("Ошибка при обработке веб-сообщения аккаунта %s", user_id)
                 try:
