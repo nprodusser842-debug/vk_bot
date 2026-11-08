@@ -389,7 +389,11 @@ def start_web_server(port: int) -> None:
 
     host = os.getenv("WEB_HOST", "127.0.0.1")
     secure = os.getenv("WEB_SECURE_COOKIES", "").strip().lower() in ("1", "true", "yes")
-    app = create_app(WebChat(TZ, WORKERS), secure_cookies=secure)
+    app = create_app(
+        WebChat(TZ, WORKERS), secure_cookies=secure,
+        invite_code=os.getenv("WEB_INVITE_CODE", "").strip() or None,
+        allow_guests=os.getenv("WEB_ALLOW_GUESTS", "1").strip().lower() not in ("0", "false", "no"),
+    )
 
     def serve() -> None:
         try:

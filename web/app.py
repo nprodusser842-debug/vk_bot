@@ -3,6 +3,7 @@
 позже к нему можно привязать логин/пароль и VK, не теряя данных.
 """
 
+import hmac
 import os
 import threading
 import time
@@ -13,6 +14,7 @@ from urllib.parse import quote, urlparse
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 
 from db import database as db
+from web import auth
 from web.service import MAX_TEXT_CHARS, WebChat
 
 COOKIE_NAME = "session"
@@ -21,6 +23,7 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 _new_account_hits: Dict[str, Deque[float]] = defaultdict(deque)
 _new_account_lock = threading.Lock()
+_login_throttle = auth.LoginThrottle()
 
 
 def _may_create_account(ip: str) -> bool:
@@ -35,7 +38,13 @@ def _may_create_account(ip: str) -> bool:
         return True
 
 
-def create_app(chat: WebChat, secure_cookies: bool = False) -> Flask:
+def create_app(
+    chat: WebChat, secure_cookies: bool = False, invite_code: Optional[str] = None, allow_guests: bool = True,
+) -> Flask:
+    """
+    invite_code — если задан, регистрация по логину требует этот код (чтобы чужие не заводили аккаунты).
+    allow_guests=False — писать боту можно только после входа или регистрации.
+    """
     app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
@@ -57,7 +66,7 @@ def create_app(chat: WebChat, secure_cookies: bool = False) -> Flask:
 
     def current_user(create: bool = False) -> Optional[int]:
         user_id = db.get_session_user(request.cookies.get(COOKIE_NAME))
-        if user_id is None and create:
+        if user_id is None and create and allow_guests:
             if not _may_create_account(request.remote_addr or "?"):
                 abort(429)
             user_id = db.create_account()
@@ -74,10 +83,84 @@ def create_app(chat: WebChat, secure_cookies: bool = False) -> Flask:
     def index():
         return send_from_directory(STATIC_DIR, "index.html")
 
+    def me_payload(user_id: Optional[int]) -> dict:
+        base = {"allow_guests": allow_guests, "invite_required": bool(invite_code)}
+        if user_id is None:
+            return {**base, "authenticated": False, "guest": False, "login": None, "vk_linked": False}
+        login = db.get_login(user_id)
+        vk_linked = db.get_external_id(user_id, "vk") is not None
+        return {**base, "authenticated": True, "guest": login is None and not vk_linked,
+                "login": login, "vk_linked": vk_linked}
+
     @app.get("/api/me")
     def me():
-        user_id = current_user(create=True)
-        return jsonify({"guest": True, "vk_linked": db.get_external_id(user_id, "vk") is not None})
+        return jsonify(me_payload(current_user(create=True)))
+
+    def json_body() -> dict:
+        check_origin()
+        if not request.is_json:
+            abort(415)
+        payload = request.get_json(silent=True)
+        return payload if isinstance(payload, dict) else {}
+
+    def start_session(user_id: int) -> None:
+        """Новая сессия на вход/регистрацию; прежняя закрывается (токен каждый раз новый)."""
+        db.delete_session(request.cookies.get(COOKIE_NAME))
+        g.new_token = db.create_session(user_id)
+
+    @app.post("/api/auth/register")
+    def register():
+        body = json_body()
+        login, password, invite = body.get("login"), body.get("password"), body.get("invite")
+        if invite_code and not (isinstance(invite, str) and hmac.compare_digest(invite.strip(), invite_code)):
+            return jsonify({"error": "bad_invite"}), 403
+        error = auth.validate_login(login) or auth.validate_password(password, login if isinstance(login, str) else "")
+        if error:
+            return jsonify({"error": error}), 400
+        if db.get_credentials_by_login(login):
+            return jsonify({"error": "login_taken"}), 409
+        user_id = current_user()
+        created_here = False
+        if user_id is not None and db.get_login(user_id) is not None:
+            return jsonify({"error": "already_registered"}), 409
+        if user_id is None:
+            # Нового человека заводим отдельным аккаунтом; гостя (с его перепиской и данными) — просто «повышаем»
+            if not _may_create_account(request.remote_addr or "?"):
+                abort(429)
+            user_id, created_here = db.create_account(), True
+        result = db.create_credentials(user_id, login, auth.hash_password(password))
+        if result != "ok":
+            if created_here:
+                db.delete_account_if_empty(user_id)
+            return jsonify({"error": "login_taken" if result == "login_taken" else "failed"}), 409
+        start_session(user_id)
+        return jsonify(me_payload(user_id)), 201
+
+    @app.post("/api/auth/login")
+    def login_route():
+        body = json_body()
+        login, password = body.get("login"), body.get("password")
+        if not isinstance(login, str) or not isinstance(password, str) or len(login) > 64 or len(password) > 256:
+            return jsonify({"error": "bad_credentials"}), 401
+        ip = request.remote_addr or "?"
+        if _login_throttle.blocked(ip, login):
+            return jsonify({"error": "too_many_attempts"}), 429
+        cred = db.get_credentials_by_login(login)
+        ok = auth.verify_password(password, cred["password_hash"] if cred else auth.DUMMY_HASH)
+        if not (cred and ok):
+            _login_throttle.fail(ip, login)
+            return jsonify({"error": "bad_credentials"}), 401
+        _login_throttle.success(ip, login)
+        start_session(cred["user_id"])
+        return jsonify(me_payload(cred["user_id"]))
+
+    @app.post("/api/auth/logout")
+    def logout():
+        check_origin()
+        db.delete_session(request.cookies.get(COOKIE_NAME))
+        resp = jsonify({"ok": True})
+        resp.delete_cookie(COOKIE_NAME, path="/")
+        return resp
 
     @app.get("/api/messages")
     def messages():
@@ -99,6 +182,8 @@ def create_app(chat: WebChat, secure_cookies: bool = False) -> Flask:
         if len(text) > MAX_TEXT_CHARS:
             return jsonify({"error": "too_long"}), 413
         user_id = current_user(create=True)
+        if user_id is None:
+            return jsonify({"error": "login_required"}), 401
         if chat.submit(user_id, text.strip()) == "limited":
             return jsonify({"error": "rate_limited"}), 429
         return jsonify({"ok": True}), 202

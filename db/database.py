@@ -302,6 +302,17 @@ def init_db():
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id)")
 
+        # 12. Вход по логину и паролю (необязателен: можно входить только через VK). Пароль — только хеш.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS web_credentials (
+            user_id INTEGER PRIMARY KEY,
+            login TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+
         # --- Миграция старых баз: добавляем недостающие колонки ---
         _ensure_column(cursor, "profiles", "sex", "TEXT")
         _ensure_column(cursor, "profiles", "days_per_week", "INTEGER")
@@ -498,6 +509,61 @@ def delete_session(token: Optional[str]) -> None:
     if token:
         with get_connection() as conn:
             conn.execute("DELETE FROM web_sessions WHERE token_hash = ?", (_token_hash(token),))
+
+
+# ==================== ЛОГИН И ПАРОЛЬ ====================
+
+def create_credentials(user_id: int, login: str, password_hash: str) -> str:
+    """
+    Задаёт аккаунту логин и пароль. 'ok' | 'login_taken' (логин занят, регистр не важен) |
+    'has_credentials' (у аккаунта уже есть логин) | 'no_user'.
+    """
+    with get_connection(immediate=True) as conn:
+        if not conn.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,)).fetchone():
+            return "no_user"
+        if conn.execute("SELECT 1 FROM web_credentials WHERE user_id = ?", (user_id,)).fetchone():
+            return "has_credentials"
+        if conn.execute("SELECT 1 FROM web_credentials WHERE login = ?", (login,)).fetchone():
+            return "login_taken"
+        conn.execute(
+            "INSERT INTO web_credentials (user_id, login, password_hash) VALUES (?, ?, ?)",
+            (user_id, login, password_hash),
+        )
+        return "ok"
+
+
+def get_credentials_by_login(login: str) -> Optional[Dict[str, Any]]:
+    """{'user_id', 'login', 'password_hash'} по логину (без учёта регистра) или None."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT user_id, login, password_hash FROM web_credentials WHERE login = ?", (login,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_login(user_id: int) -> Optional[str]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT login FROM web_credentials WHERE user_id = ?", (user_id,)).fetchone()
+    return row["login"] if row else None
+
+
+def set_password_hash(login: str, password_hash: str) -> bool:
+    """Меняет пароль существующего логина (используется командой сброса пароля). False — такого логина нет."""
+    with get_connection() as conn:
+        cur = conn.execute("UPDATE web_credentials SET password_hash = ? WHERE login = ?", (password_hash, login))
+        if cur.rowcount:
+            # после смены пароля старые входы перестают действовать
+            conn.execute(
+                "DELETE FROM web_sessions WHERE user_id = (SELECT user_id FROM web_credentials WHERE login = ?)",
+                (login,),
+            )
+        return bool(cur.rowcount)
+
+
+def delete_account_if_empty(user_id: int) -> None:
+    """Удаляет только что созданный пустой аккаунт (например, если регистрация не удалась)."""
+    with get_connection() as conn:
+        conn.execute("DELETE FROM users WHERE user_id = ? AND fsm_state = 'NEW'", (user_id,))
 
 
 # ==================== ИСТОРИЯ ПЕРЕПИСКИ ====================

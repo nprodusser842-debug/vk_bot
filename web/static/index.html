@@ -13,6 +13,7 @@
   <header class="top">
     <div class="title">AI-тренер</div>
     <div class="sub" id="status" aria-live="polite"></div>
+    <button id="accountBtn" type="button" class="btn small account" hidden></button>
   </header>
   <main id="log" class="log" aria-live="polite"></main>
   <div id="start" class="start" hidden>
@@ -26,6 +27,27 @@
     <button id="send" type="submit" class="btn send" aria-label="Отправить">➤</button>
   </form>
 </div>
+<dialog id="authDialog" aria-labelledby="authTitle">
+  <form id="authForm" novalidate>
+    <h2 id="authTitle">Вход</h2>
+    <label>Логин
+      <input id="authLogin" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32">
+    </label>
+    <label>Пароль
+      <input id="authPass" type="password" autocomplete="current-password" maxlength="128">
+    </label>
+    <label id="inviteRow" hidden>Код приглашения
+      <input id="authInvite" autocomplete="off" autocapitalize="none" spellcheck="false">
+    </label>
+    <p id="authHint" class="hint"></p>
+    <p id="authError" class="err" role="alert" hidden></p>
+    <div class="actions">
+      <button id="authSubmit" type="submit" class="btn primary">Войти</button>
+      <button id="authCancel" type="button" class="btn">Отмена</button>
+    </div>
+    <button id="authSwitch" type="button" class="link"></button>
+  </form>
+</dialog>
 <script src="/static/app.js"></script>
 </body>
 </html>

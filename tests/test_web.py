@@ -26,6 +26,7 @@ class WebCase(DbTestCase):
     def setUp(self):
         super().setUp()
         web_app._new_account_hits.clear()
+        web_app._login_throttle.clear()
         self.chat = WebChat(ZoneInfo("Europe/Moscow"), executor=SyncExecutor())
         self.app = web_app.create_app(self.chat)
         self.client = self.app.test_client()
@@ -54,7 +55,9 @@ class SessionTest(WebCase):
 
     def test_me_creates_guest_account_with_httponly_cookie(self):
         resp = self.client.get("/api/me")
-        self.assertEqual(resp.get_json(), {"guest": True, "vk_linked": False})
+        info = resp.get_json()
+        self.assertTrue(info["authenticated"] and info["guest"])
+        self.assertEqual((info["login"], info["vk_linked"]), (None, False))
         cookie = resp.headers["Set-Cookie"]
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Lax", cookie)
@@ -168,6 +171,128 @@ class FileDownloadTest(WebCase):
         stranger.get("/api/me")
         self.assertEqual(stranger.get(f"/api/files/{mid}").status_code, 404)
         self.assertEqual(self.app.test_client().get(f"/api/files/{mid}").status_code, 404)
+
+
+class AuthTest(WebCase):
+    GOOD = {"login": "Ivan_K", "password": "correct horse"}
+
+    def register(self, client, **over):
+        return client.post("/api/auth/register", json={**self.GOOD, **over})
+
+    def login(self, client, **over):
+        return client.post("/api/auth/login", json={**self.GOOD, **over})
+
+    def test_guest_registration_keeps_history_and_account(self):
+        self.post(self.client, "Привет")
+        guest_id = self.user_of(self.client)
+        old_cookie = self.client.get_cookie("session").value
+        resp = self.register(self.client)
+        self.assertEqual(resp.status_code, 201)
+        info = resp.get_json()
+        self.assertEqual((info["login"], info["guest"]), ("Ivan_K", False))
+        self.assertEqual(self.user_of(self.client), guest_id)          # тот же аккаунт, данные на месте
+        self.assertTrue(any(m["direction"] == "in" for m in self.messages(self.client)))
+        self.assertNotEqual(self.client.get_cookie("session").value, old_cookie)  # токен обновлён
+        self.assertIsNone(db.get_session_user(old_cookie))
+
+    def test_login_from_another_browser_sees_same_conversation(self):
+        self.post(self.client, "Привет")
+        self.register(self.client)
+        second = self.app.test_client()
+        self.assertEqual(self.login(second).status_code, 200)
+        self.assertEqual(self.user_of(second), self.user_of(self.client))
+        self.assertEqual([m["id"] for m in self.messages(second)], [m["id"] for m in self.messages(self.client)])
+
+    def test_register_without_session_creates_new_account(self):
+        fresh = self.app.test_client()
+        self.assertEqual(self.register(fresh).status_code, 201)
+        self.assertGreaterEqual(self.user_of(fresh), db.WEB_ID_START)
+
+    def test_login_is_case_insensitive_and_unique(self):
+        self.register(self.client)
+        self.assertEqual(self.register(self.app.test_client(), login="ivan_k").status_code, 409)
+        self.assertEqual(self.login(self.app.test_client(), login="IVAN_K").status_code, 200)
+
+    def test_failed_duplicate_registration_leaves_no_orphan_account(self):
+        self.register(self.client)
+        with db.get_connection() as conn:
+            before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        self.assertEqual(self.register(self.app.test_client()).status_code, 409)
+        with db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0], before)
+
+    def test_registered_user_cannot_register_again(self):
+        self.register(self.client)
+        self.assertEqual(self.register(self.client, login="other_name").status_code, 409)
+
+    def test_input_validation(self):
+        for over in ({"login": "ab"}, {"login": "bad login!"}, {"login": "я" * 5}, {"login": None},
+                     {"password": "short"}, {"password": "x" * 129}, {"password": 12345678}, {"login": "ivan_kuz", "password": "IVAN_KUZ"}):
+            self.assertEqual(self.register(self.app.test_client(), **over).status_code, 400, over)
+
+    def test_password_is_stored_hashed(self):
+        self.register(self.client)
+        stored = db.get_credentials_by_login("ivan_k")["password_hash"]
+        self.assertNotIn(self.GOOD["password"], stored)
+        self.assertTrue(stored.startswith("scrypt$"))
+
+    def test_wrong_credentials_do_not_reveal_which_part_is_wrong(self):
+        self.register(self.client)
+        wrong_pw = self.login(self.app.test_client(), password="wrong password")
+        no_user = self.login(self.app.test_client(), login="nobody_here")
+        self.assertEqual((wrong_pw.status_code, no_user.status_code), (401, 401))
+        self.assertEqual(wrong_pw.get_json(), no_user.get_json())
+
+    def test_login_throttle_blocks_after_repeated_failures(self):
+        self.register(self.client)
+        codes = [self.login(self.app.test_client(), password="wrong password").status_code for _ in range(6)]
+        self.assertEqual(codes, [401] * 5 + [429])
+        self.assertEqual(self.login(self.app.test_client()).status_code, 429)   # даже верный пароль, пока блок
+        self.assertEqual(self.login(self.app.test_client(), login="someone_else").status_code, 401)  # другой логин не затронут
+
+    def test_logout_invalidates_session(self):
+        self.register(self.client)
+        token = self.client.get_cookie("session").value
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 200)
+        self.assertIsNone(db.get_session_user(token))
+        self.assertEqual(self.messages(self.client), [])
+
+    def test_auth_endpoints_reject_foreign_origin_and_non_json(self):
+        evil = {"Origin": "https://evil.example"}
+        self.assertEqual(self.client.post("/api/auth/login", json=self.GOOD, headers=evil).status_code, 403)
+        self.assertEqual(self.client.post("/api/auth/register", json=self.GOOD, headers=evil).status_code, 403)
+        self.assertEqual(self.client.post("/api/auth/logout", headers=evil).status_code, 403)
+        self.assertEqual(self.client.post("/api/auth/login", data="x", content_type="text/plain").status_code, 415)
+
+    def test_password_reset_command_changes_password_and_closes_sessions(self):
+        from web import auth
+        self.register(self.client)
+        self.assertTrue(db.set_password_hash("ivan_k", auth.hash_password("brand new pass")))
+        self.assertEqual(self.messages(self.client), [])               # старый вход закрыт
+        self.assertEqual(self.login(self.app.test_client()).status_code, 401)
+        self.assertEqual(self.login(self.app.test_client(), password="brand new pass").status_code, 200)
+        self.assertFalse(db.set_password_hash("no_such_login", "x"))
+
+
+class InviteAndGuestModeTest(WebCase):
+    def test_invite_code_required_for_registration(self):
+        app = web_app.create_app(self.chat, invite_code="club-2026")
+        c = app.test_client()
+        body = {"login": "newuser", "password": "correct horse"}
+        self.assertEqual(c.post("/api/auth/register", json=body).status_code, 403)
+        self.assertEqual(c.post("/api/auth/register", json={**body, "invite": "wrong"}).status_code, 403)
+        self.assertEqual(c.post("/api/auth/register", json={**body, "invite": " club-2026 "}).status_code, 201)
+        self.assertTrue(c.get("/api/me").get_json()["invite_required"])
+
+    def test_guests_disabled_requires_login_before_chat(self):
+        app = web_app.create_app(self.chat, allow_guests=False)
+        c = app.test_client()
+        info = c.get("/api/me").get_json()
+        self.assertEqual((info["authenticated"], info["allow_guests"]), (False, False))
+        self.assertEqual(c.post("/api/message", json={"text": "Привет"}).status_code, 401)
+        self.assertEqual(c.get("/api/messages").get_json(), {"messages": []})
+        c.post("/api/auth/register", json={"login": "member", "password": "correct horse"})
+        self.assertEqual(c.post("/api/message", json={"text": "Привет"}).status_code, 202)
 
 
 class SharedLockTest(unittest.TestCase):
