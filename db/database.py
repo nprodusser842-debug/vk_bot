@@ -355,6 +355,7 @@ def init_db():
         _ensure_column(cursor, "program_exercises", "alt_exercise_id", "TEXT")
         _ensure_column(cursor, "program_exercises", "alt_target_weight", "REAL")
         _ensure_column(cursor, "programs", "variant_week", "INTEGER DEFAULT 0")
+        _ensure_column(cursor, "programs", "variant_cal", "INTEGER DEFAULT 0")   # 1 — variant_week считается по неделям пн–вс
         _ensure_column(cursor, "programs", "overview", "TEXT")
         _ensure_column(cursor, "programs", "parent_program_id", "INTEGER")
         _ensure_column(cursor, "programs", "change_reason", "TEXT")
@@ -1253,7 +1254,7 @@ def swap_program_variants(program_id: int, week_index: int, swaps: List[Dict[str
                  s["alt_exercise_id"], float(s["alt_target_weight"]) if s.get("alt_target_weight") else None,
                  int(s["id"]), program_id),
             )
-        conn.execute("UPDATE programs SET variant_week = ? WHERE id = ?", (int(week_index), program_id))
+        conn.execute("UPDATE programs SET variant_week = ?, variant_cal = 1 WHERE id = ?", (int(week_index), program_id))
 
 
 def save_program(

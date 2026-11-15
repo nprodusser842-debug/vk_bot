@@ -316,3 +316,65 @@ class PromptRulesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CalendarWeekTest(DbTestCase):
+    """Неделя варианта — календарная (пн–вс), а не «7 дней от создания»."""
+    UID = 95
+    WED = datetime.date(2026, 10, 14)      # среда
+
+    def setUp(self):
+        super().setUp()
+        db.get_or_create_user(self.UID)
+        db.finish_onboarding(self.UID, {"goal": "hypertrophy"}, ["bodyweight", "barbell", "ez_bar", "cable_crossover"])
+        days = [{"day_name": "День 1", "exercises": [_ex(BARBELL, 40.0), _ex(ROPE, 20.0)]}]
+        variants.attach_alternates(days, ALL_IDS)
+        db.save_program(self.UID, "Тест", "custom", days)
+        with db.get_connection(immediate=True) as conn:
+            conn.execute("UPDATE programs SET created_at = ? WHERE user_id = ?", (f"{self.WED} 09:00:00", self.UID))
+
+    def current(self):
+        return {e["exercise_id"] for e in db.get_active_program(self.UID)["days"][0]["exercises"]}
+
+    def test_week_index_is_monday_based(self):
+        sun, mon = datetime.date(2026, 10, 18), datetime.date(2026, 10, 19)
+        self.assertEqual(variants.week_index(self.WED, sun), 0)
+        self.assertEqual(variants.week_index(self.WED, mon), 1)
+        self.assertEqual(variants.week_index(self.WED, datetime.date(2026, 10, 26)), 2)
+
+    def test_variant_changes_on_monday_not_after_seven_days(self):
+        self.assertFalse(variants.sync_week(self.UID, datetime.date(2026, 10, 18)))       # воскресенье — ещё неделя 0
+        self.assertEqual(self.current(), {BARBELL, ROPE})
+        self.assertTrue(variants.sync_week(self.UID, datetime.date(2026, 10, 19)))        # понедельник — новый вариант
+        self.assertEqual(self.current(), {EZ, STRAIGHT})
+        self.assertFalse(variants.sync_week(self.UID, datetime.date(2026, 10, 25)))       # всё ещё эта неделя
+        self.assertTrue(variants.sync_week(self.UID, datetime.date(2026, 10, 26)))
+        self.assertEqual(self.current(), {BARBELL, ROPE})
+
+    def test_weights_are_kept_per_exercise(self):
+        variants.sync_week(self.UID, datetime.date(2026, 10, 19))
+        with db.get_connection(immediate=True) as conn:
+            conn.execute("UPDATE program_exercises SET target_weight = 38 WHERE exercise_id = ?", (EZ,))
+        variants.sync_week(self.UID, datetime.date(2026, 10, 26))
+        row = next(e for e in db.get_active_program(self.UID)["days"][0]["exercises"] if e["exercise_id"] == BARBELL)
+        self.assertEqual((row["target_weight"], row["alt_exercise_id"], row["alt_target_weight"]), (40.0, EZ, 38.0))
+
+    def test_plan_view_uses_calendar_week(self):
+        prog = db.get_active_program(self.UID)
+        day = prog["days"][0]
+        w = {e["id"]: e["target_weight"] for e in day["exercises"]}
+        same, _ = variants.plan_view(prog, day, w, datetime.date(2026, 10, 18))
+        nxt, _ = variants.plan_view(prog, day, w, datetime.date(2026, 10, 19))
+        self.assertEqual({e["exercise_id"] for e in same["exercises"]}, {BARBELL, ROPE})
+        self.assertEqual({e["exercise_id"] for e in nxt["exercises"]}, {EZ, STRAIGHT})
+
+    def test_legacy_program_keeps_its_current_variant(self):
+        # старая схема: создана в среду, через 7 дней (в среду 21.10) вариант сменился, variant_week = 1, variant_cal = 0
+        with db.get_connection(immediate=True) as conn:
+            conn.execute("UPDATE programs SET variant_week = 1, variant_cal = 0 WHERE user_id = ?", (self.UID,))
+            conn.execute("UPDATE program_exercises SET exercise_id = ?, alt_exercise_id = ? WHERE exercise_id = ?", (EZ, BARBELL, BARBELL))
+        # в среду 21.10 ничего не меняется, а в понедельник 26.10 — смена на соседний вариант
+        self.assertFalse(variants.sync_week(self.UID, datetime.date(2026, 10, 21)))
+        self.assertFalse(variants.sync_week(self.UID, datetime.date(2026, 10, 25)))
+        self.assertTrue(variants.sync_week(self.UID, datetime.date(2026, 10, 26)))
+        self.assertIn(BARBELL, self.current())

@@ -4,7 +4,8 @@
 ТЕКУЩЕЙ недели (с его весом), а второй вариант и его вес хранятся рядом (alt_exercise_id / alt_target_weight).
 Смена недели просто меняет их местами, так что остальной код (отчёты, прогрессия, показ) работает как раньше.
 
-Неделя считается от даты создания программы: 1-я неделя — первые 7 дней. Вариант на неделю один для всех дней программы.
+Неделя — календарная, с понедельника по воскресенье: 0 — неделя, в которую создана программа (даже если до воскресенья
+осталось пара дней), дальше по одной. Вариант на неделю один для всех дней программы; варианты соседних недель разные.
 """
 
 import datetime
@@ -18,9 +19,25 @@ from db import database as db
 log = logging.getLogger("trainer-bot.variants")
 
 
+def _monday(day: datetime.date) -> datetime.date:
+    return day - datetime.timedelta(days=day.weekday())
+
+
 def week_index(created: datetime.date, today: datetime.date) -> int:
-    """Номер недели программы: 0 — первые 7 дней, 1 — следующие и т. д."""
-    return max(0, (today - created).days // 7)
+    """Номер недели программы (пн–вс): 0 — неделя создания программы, 1 — следующая и т. д."""
+    return max(0, (_monday(today) - _monday(created)).days // 7)
+
+
+def _stored_week(prog: Dict[str, Any], created: datetime.date) -> int:
+    """
+    Номер недели, которой соответствуют сохранённые в программе варианты. Программы, у которых вариант менялся по старой
+    схеме (через 7 дней после создания, поле variant_cal = 0), пересчитываем в календарную неделю той же даты:
+    так текущий вариант не «перевернётся» при переходе на недели пн–вс.
+    """
+    stored = int(prog.get("variant_week") or 0)
+    if prog.get("variant_cal"):
+        return stored
+    return week_index(created, created + datetime.timedelta(days=7 * stored))
 
 
 def _created_date(prog: Dict[str, Any]) -> Optional[datetime.date]:
@@ -104,7 +121,7 @@ def sync_week(user_id: int, today: datetime.date) -> bool:
     if created is None:
         return False
     current = week_index(created, today)
-    stored = int(prog.get("variant_week") or 0)
+    stored = _stored_week(prog, created)
     if current == stored:
         return False
 
@@ -138,7 +155,7 @@ def plan_view(
     created = _created_date(prog)
     if created is None or target_date is None:
         return day, weights
-    if (week_index(created, target_date) - int(prog.get("variant_week") or 0)) % 2 == 0:
+    if (week_index(created, target_date) - _stored_week(prog, created)) % 2 == 0:
         return day, weights
     new_weights = dict(weights)
     exercises = []
