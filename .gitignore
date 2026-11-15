@@ -16,3 +16,8 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+
+# Файлы, которые появляются на сервере при работе
+bot.pid
+*.log
+backups/

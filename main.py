@@ -449,6 +449,7 @@ def start_web_server(port: int) -> None:
         invite_code=os.getenv("WEB_INVITE_CODE", "").strip() or None,
         allow_guests=os.getenv("WEB_ALLOW_GUESTS", "1").strip().lower() not in ("0", "false", "no"),
         allow_vk_login=os.getenv("WEB_VK_LOGIN", "1").strip().lower() not in ("0", "false", "no"),
+        trust_proxy=os.getenv("WEB_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes"),
     )
 
     def serve() -> None:

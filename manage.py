@@ -2,10 +2,16 @@
 Служебные команды (запускать на компьютере, где работает бот):
   python manage.py list-users          — аккаунты: логин, привязка VK
   python manage.py set-password ЛОГИН  — задать новый пароль (старые входы в вебе закроются)
+  python manage.py backup [ПАПКА] [СКОЛЬКО_ХРАНИТЬ]
+                                       — копия базы данных в ПАПКУ (по умолчанию backups, хранить 14 последних).
+                                         Можно запускать, пока бот работает: копия получается целостной.
 """
 
+import datetime
 import getpass
+import glob
 import os
+import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -45,11 +51,48 @@ def set_password(login: str) -> int:
     return 0
 
 
+def backup(target_dir: str = "backups", keep: int = 14) -> str:
+    """
+    Целостная копия базы (встроенный механизм SQLite, а не простое копирование файла — оно при работающем боте
+    может дать битую копию). Проверяет копию и удаляет самые старые, оставляя keep последних. Возвращает путь к копии.
+    """
+    os.makedirs(target_dir, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    path = os.path.join(target_dir, f"fitness_bot-{stamp}.db")
+    src = sqlite3.connect(db.DB_FILE)
+    dst = sqlite3.connect(path)
+    try:
+        src.backup(dst)
+        if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise RuntimeError("Копия не прошла проверку целостности")
+    except Exception:
+        dst.close()
+        src.close()
+        if os.path.exists(path):
+            os.remove(path)
+        raise
+    dst.close()
+    src.close()
+    try:
+        os.chmod(path, 0o600)  # в копии пароли (хеши) и личные данные: чужим читать незачем
+    except OSError:
+        pass
+    old = sorted(glob.glob(os.path.join(target_dir, "fitness_bot-*.db")))[:-max(1, keep)]
+    for name in old:
+        os.remove(name)
+    return path
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "list-users":
         list_users()
     elif len(sys.argv) == 3 and sys.argv[1] == "set-password":
         sys.exit(set_password(sys.argv[2]))
+    elif len(sys.argv) in (2, 3, 4) and sys.argv[1] == "backup":
+        if not os.path.exists(db.DB_FILE):
+            sys.exit(f"База данных не найдена: {db.DB_FILE}")
+        keep_count = int(sys.argv[3]) if len(sys.argv) == 4 and sys.argv[3].isdigit() else 14
+        print("Копия сохранена:", backup(sys.argv[2] if len(sys.argv) >= 3 else "backups", keep_count))
     else:
         print(__doc__)
         sys.exit(2)

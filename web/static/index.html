@@ -6,6 +6,12 @@
 <meta name="color-scheme" content="light dark">
 <title>AI-тренер</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<meta name="theme-color" content="#2f6feb">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Тренер">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -57,7 +63,9 @@
     <p class="row-line" id="accountVk"></p>
     <p class="row-line" id="accountTz"></p>
     <p class="row-line" id="accountNotify"></p>
+    <p class="row-line" id="accountInstall" hidden></p>
     <div class="stack">
+      <button id="accountInstallBtn" type="button" class="btn primary" hidden>Установить приложение</button>
       <button id="accountSetTz" type="button" class="btn" hidden></button>
       <button id="accountEnableNotify" type="button" class="btn" hidden>Включить уведомления</button>
       <button id="accountAddVk" type="button" class="btn vk" hidden>Привязать VK</button>

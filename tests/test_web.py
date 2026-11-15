@@ -304,3 +304,78 @@ class SharedLockTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrustProxyTest(WebCase):
+    """За прокси посетители различаются по X-Forwarded-For; без доверия к прокси этот заголовок подделать нельзя."""
+
+    def hit(self, client, ip, path="/api/me"):
+        return client.get(path, headers={"X-Forwarded-For": ip}).status_code
+
+    def test_trusted_proxy_gives_each_visitor_own_limit(self):
+        app = web_app.create_app(self.chat, trust_proxy=True)
+        with mock.patch.object(web_app, "NEW_ACCOUNTS_PER_HOUR", 1):
+            self.assertEqual(self.hit(app.test_client(), "203.0.113.1"), 200)
+            self.assertEqual(self.hit(app.test_client(), "203.0.113.1"), 429)   # тот же адрес — лимит исчерпан
+            self.assertEqual(self.hit(app.test_client(), "203.0.113.2"), 200)   # другой посетитель — свой лимит
+
+    def test_untrusted_forwarded_header_cannot_bypass_limit(self):
+        app = web_app.create_app(self.chat)   # прямой доступ: заголовок игнорируется
+        with mock.patch.object(web_app, "NEW_ACCOUNTS_PER_HOUR", 1):
+            self.assertEqual(self.hit(app.test_client(), "203.0.113.1"), 200)
+            self.assertEqual(self.hit(app.test_client(), "203.0.113.2"), 429)   # подмена адреса не помогает
+
+    def test_login_throttle_is_per_visitor_behind_proxy(self):
+        app = web_app.create_app(self.chat, trust_proxy=True)
+        c = app.test_client()
+        c.post("/api/auth/register", json={"login": "ivan_k", "password": "correct horse"})
+        bad = {"login": "ivan_k", "password": "wrong password"}
+        for _ in range(5):
+            c.post("/api/auth/login", json=bad, headers={"X-Forwarded-For": "198.51.100.7"})
+        self.assertEqual(c.post("/api/auth/login", json=bad, headers={"X-Forwarded-For": "198.51.100.7"}).status_code, 429)
+        good = {"login": "ivan_k", "password": "correct horse"}
+        self.assertEqual(c.post("/api/auth/login", json=good, headers={"X-Forwarded-For": "198.51.100.8"}).status_code, 200)
+
+
+class PwaTest(WebCase):
+    def test_manifest_is_valid_and_icons_exist(self):
+        import json
+        resp = self.client.get("/manifest.webmanifest")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.mimetype, "application/manifest+json")
+        data = json.loads(resp.get_data(as_text=True))
+        resp.close()
+        self.assertEqual((data["display"], data["start_url"], data["scope"]), ("standalone", "/", "/"))
+        purposes = {(i["sizes"], i["purpose"]) for i in data["icons"]}
+        self.assertTrue({("192x192", "any"), ("512x512", "any"), ("512x512", "maskable")} <= purposes)
+        for icon in data["icons"]:
+            r = self.client.get(icon["src"])
+            self.assertEqual((r.status_code, r.mimetype), (200, "image/png"), icon["src"])
+            r.close()
+
+    def test_service_worker_served_from_root_and_never_cached_by_browser(self):
+        resp = self.client.get("/sw.js")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("javascript", resp.mimetype)
+        self.assertEqual(resp.headers["Cache-Control"], "no-cache")
+        body = resp.get_data(as_text=True)
+        resp.close()
+        self.assertIn('indexOf("/api/") === 0', body)   # данные пользователя в кеш не попадают
+
+    def test_manifest_does_not_lock_orientation(self):
+        import json
+        resp = self.client.get("/manifest.webmanifest")
+        data = json.loads(resp.get_data(as_text=True))
+        resp.close()
+        self.assertNotIn("orientation", data)   # планшеты и компьютеры не должны быть привязаны к портрету
+
+    def test_service_worker_caches_only_complete_same_origin_responses(self):
+        resp = self.client.get("/sw.js")
+        body = resp.get_data(as_text=True)
+        resp.close()
+        self.assertIn('res.status === 200 && res.type === "basic"', body)
+
+    def test_page_links_manifest_and_apple_icon(self):
+        html = self.client.get("/").get_data(as_text=True)
+        for needle in ('rel="manifest"', 'rel="apple-touch-icon"', 'name="theme-color"'):
+            self.assertIn(needle, html)

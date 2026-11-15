@@ -262,6 +262,7 @@
     el("accountSetTz").hidden = !(differs || !me.timezone_set);
     if (!el("accountSetTz").hidden) el("accountSetTz").textContent = "Использовать пояс браузера (" + browserTz + ")";
     renderNotify();
+    renderInstall();
     dlg2.showModal();
   }
 
@@ -274,6 +275,41 @@
         body: JSON.stringify({ timezone: name }) })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (d) { if (d) me = d; return d; });
+  }
+
+  // ---------- установка на экран телефона / компьютера (PWA) ----------
+  var installEvt = null;
+  function isStandalone() {
+    return (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone === true;
+  }
+  function isIos() { return /iphone|ipad|ipod/i.test(navigator.userAgent); }
+
+  window.addEventListener("beforeinstallprompt", function (e) { e.preventDefault(); installEvt = e; });
+  window.addEventListener("appinstalled", function () { installEvt = null; });
+
+  function renderInstall() {
+    var hint = el("accountInstall"), btn = el("accountInstallBtn");
+    btn.hidden = true;
+    hint.hidden = true;
+    if (isStandalone()) return;
+    if (installEvt) {
+      btn.hidden = false;
+    } else if (isIos()) {
+      hint.textContent = "Чтобы установить как приложение: кнопка «Поделиться» в Safari → «На экран Домой».";
+      hint.hidden = false;
+    }
+  }
+
+  el("accountInstallBtn").addEventListener("click", function () {
+    if (!installEvt) return;
+    installEvt.prompt();
+    installEvt.userChoice.then(function () { installEvt = null; renderInstall(); });
+  });
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", function () {
+      navigator.serviceWorker.register("/sw.js").catch(function () {});
+    });
   }
 
   function renderNotify() {

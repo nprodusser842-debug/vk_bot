@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from typing import Deque, Dict, Optional
 from urllib.parse import quote, urlparse
 
+from werkzeug.middleware.proxy_fix import ProxyFix
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 
 from core import tzutil
@@ -57,14 +58,18 @@ def _allow_vk_start(ip: str) -> bool:
 
 def create_app(
     chat: WebChat, secure_cookies: bool = False, invite_code: Optional[str] = None, allow_guests: bool = True,
-    allow_vk_login: bool = True,
+    allow_vk_login: bool = True, trust_proxy: bool = False,
 ) -> Flask:
     """
     invite_code — если задан, регистрация по логину требует этот код (чтобы чужие не заводили аккаунты).
     allow_guests=False — писать боту можно только после входа или регистрации.
     allow_vk_login=False — вход и привязка через код из VK выключены.
+    trust_proxy=True — сайт стоит за обратным прокси (Caddy, nginx): настоящий адрес посетителя берётся из
+    X-Forwarded-For, который ставит прокси. Включать ТОЛЬКО за прокси: при прямом доступе заголовок можно подделать.
     """
     app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
+    if trust_proxy:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
     @app.after_request
@@ -101,6 +106,17 @@ def create_app(
     @app.get("/")
     def index():
         return send_from_directory(STATIC_DIR, "index.html")
+
+    @app.get("/manifest.webmanifest")
+    def manifest():
+        return send_from_directory(STATIC_DIR, "manifest.webmanifest", mimetype="application/manifest+json")
+
+    @app.get("/sw.js")
+    def service_worker():
+        # Service worker обязан отдаваться с корня (иначе у него будет узкая область) и никогда не кешироваться браузером
+        resp = send_from_directory(STATIC_DIR, "sw.js", mimetype="text/javascript")
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
     def me_payload(user_id: Optional[int]) -> dict:
         base = {"allow_guests": allow_guests, "invite_required": bool(invite_code), "vk_login_enabled": allow_vk_login}
