@@ -199,6 +199,17 @@ def _find_day(prog: Dict[str, Any], name: Optional[str]) -> Optional[Dict[str, A
     return None
 
 
+def _is_true(value: Any) -> bool:
+    return value is True or (isinstance(value, str) and value.strip().lower() in ("true", "да", "yes", "1"))
+
+
+def _missed_note(name: str, outcome: str, weight: float) -> str:
+    if outcome == "drop":
+        return (f"⚖️ «{name}»: норма не выполнена второй раз подряд — снижаю вес до {weight:g} кг, чтобы цель была реальной. "
+                "Выполни его по плану, дальше будем расти.")
+    return f"⚖️ «{name}»: норма не выполнена — вес остаётся {weight:g} кг, без прибавки. Выполни его в следующий раз."
+
+
 def _coerce_weight(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return None
@@ -255,7 +266,7 @@ def _with_baselines(
         points = history.get(key, [])
         base = before.get(ex["id"])
         if len(points) == 1 and points[0].get("log_id") == last_log["id"] and base and base > 0:
-            result[key] = [{**points[0], "weight": base, "log_id": None}] + points
+            result[key] = [{**points[0], "weight": base, "log_id": None, "missed": False}] + points
     return result
 
 
@@ -339,10 +350,14 @@ def _match_updates(
     weights_range: Optional[Dict[str, Any]] = None,
     history: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     beginner: bool = False,
+    notes: Optional[List[str]] = None,
+    missed_ids: Optional[set] = None,
 ) -> Dict[int, float]:
     """
     Сопоставляет обновления модели с упражнениями дня и отбрасывает неправдоподобные значения.
     Прогрессия смягчается кодом: для новичков, на больших весах и при застое (см. weights.limit_progression).
+    Недобор нормы (missed): первый раз вес без прибавки, повторно — снижение до фактического (weights.missed_progression);
+    id таких упражнений попадают в missed_ids, а пояснения для атлета — в notes.
     """
     if not isinstance(raw_updates, list):
         return {}
@@ -363,6 +378,15 @@ def _match_updates(
             log.warning("Слишком большой скачок веса %s: %s -> %s, ограничиваю", ex["exercise_name"], old_w, new_w)
             new_w = old_w + MAX_WEIGHT_JUMP_KG
         points = _ex_points(history, ex)
+        if _is_true(item.get("missed")) and old_w > 0:
+            new_w, outcome = weights.missed_progression(
+                ex, new_w, old_w, _coerce_weight(item.get("actual_weight")),
+                bool(points and points[-1].get("missed")), weights_range,
+            )
+            if missed_ids is not None:
+                missed_ids.add(ex["id"])
+            if notes is not None:
+                notes.append(_missed_note(ex["exercise_name"], outcome, new_w))
         limited = weights.limit_progression(
             ex, new_w, old_w, weights_range, beginner=beginner,
             plateau=progress.in_plateau(points), raised_last_time=progress.raised_last_time(points),
@@ -798,17 +822,21 @@ def process_workout_report(
     weights_before = {**weights_now, **(weights_override or {})} if is_correction else weights_now
 
     # лимит скачка считаем от веса ДО отчёта
+    miss_notes: List[str] = []
+    missed_ids: set = set()
     updates = _spread_to_other_days(
         prog, day,
         _match_updates(
             day, result.get("updates"), weights_before, profile.get("weights_range") if profile else None,
-            history=weight_history, beginner=beginner,
+            history=weight_history, beginner=beginner, notes=miss_notes, missed_ids=missed_ids,
         ),
     )
     weights_final = {**weights_before, **updates}
     # код дописывает то, что не должно зависеть от настроения модели: смена упражнения при плато и подсказка новичку
     last_reply = next((l["coach_reply"] for l in last_logs if not previous_log or l["id"] != previous_log["id"]), None)
     hints = report_hints(day, weights_before, weights_final, weight_history, beginner, last_reply)
+    if miss_notes:
+        message = f"{message}\n\n" + "\n".join(miss_notes)
     if hints:
         message = f"{message}\n\n{hints}"
 
@@ -835,6 +863,7 @@ def process_workout_report(
         weights_before=weights_before,
         replace_log_id=previous_log["id"] if previous_log else None,
         day_weights={ex["id"]: weights_final[ex["id"]] for ex in day["exercises"]},
+        missed_ids=missed_ids,
     )
     if not saved:
         return "Отчёт за сегодня уже принят. Для правок начни сообщение со слова «Исправление:»."

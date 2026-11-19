@@ -142,6 +142,32 @@ def limit_progression(
     return new_w
 
 
+def missed_progression(
+    ex: Dict[str, Any],
+    model_w: float,
+    old_w: float,
+    actual_w: Optional[float],
+    previous_missed: bool,
+    wr: Optional[Dict[str, Any]] = None,
+) -> tuple:
+    """
+    Вес на следующую тренировку, если норма упражнения не выполнена. Возвращает (вес, "hold" | "drop").
+      • первый недобор: вес остаётся прежним, прибавки нет (меньший вес от модели — например, при боли — сохраняем);
+      • недобор повторился (и в прошлый раз норма тоже не выполнена): вес снижается до фактического, чтобы атлет видел
+        реальную цель. Если факт не назван или не меньше планового (недобор повторов на том же весе) — на один шаг ниже.
+    """
+    if old_w <= 0:
+        return model_w, "hold"
+    if not previous_missed:
+        return min(model_w, old_w), "hold"
+    if actual_w and 0 < actual_w < old_w:
+        target = actual_w
+    else:
+        lower = round(old_w - min_step(exercise_kind(ex), wr), 2)
+        target = lower if lower > 0 else old_w
+    return min(model_w, target), "drop"
+
+
 RETURN_WEIGHT_SHARE = 0.95   # вернувшееся после замены упражнение начинаем чуть легче, чем закончили
 
 

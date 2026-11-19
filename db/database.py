@@ -355,6 +355,7 @@ def init_db():
         _ensure_column(cursor, "program_exercises", "alt_exercise_id", "TEXT")
         _ensure_column(cursor, "program_exercises", "alt_target_weight", "REAL")
         _ensure_column(cursor, "programs", "variant_week", "INTEGER DEFAULT 0")
+        _ensure_column(cursor, "weight_history", "missed", "INTEGER DEFAULT 0")   # 1 — норма упражнения в этом отчёте не выполнена
         _ensure_column(cursor, "programs", "variant_cal", "INTEGER DEFAULT 0")   # 1 — variant_week считается по неделям пн–вс
         _ensure_column(cursor, "programs", "overview", "TEXT")
         _ensure_column(cursor, "programs", "parent_program_id", "INTEGER")
@@ -1564,9 +1565,10 @@ def apply_report(
     weights_before: Dict[int, float],
     replace_log_id: Optional[int] = None,
     day_weights: Optional[Dict[int, float]] = None,
+    missed_ids: Optional[Iterable[int]] = None,
 ) -> bool:
     """
-    Атомарно (одной транзакцией) принимает отчёт:
+    Атомарно (одной транзакцией) принимает отчёт (missed_ids — id строк упражнений, где норма не выполнена):
       • проверяет защиту от дублей за дату (для новой записи);
       • при исправлении сначала откатывает веса к состоянию до исходного отчёта;
       • применяет новые веса (updates: {id строки program_exercises: вес});
@@ -1637,6 +1639,7 @@ def apply_report(
             )
             conn.execute("DELETE FROM weight_history WHERE log_id = ?", (replace_log_id,))
 
+        missed = {int(i) for i in (missed_ids or ())}
         for row_id, weight in (day_weights or {}).items():
             ex = conn.execute(
                 "SELECT exercise_id, exercise_name FROM program_exercises WHERE id = ? AND program_id = ?",
@@ -1647,11 +1650,11 @@ def apply_report(
             conn.execute(
                 """
                 INSERT INTO weight_history
-                (user_id, program_id, log_id, workout_date, exercise_key, exercise_id, exercise_name, weight)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (user_id, program_id, log_id, workout_date, exercise_key, exercise_id, exercise_name, weight, missed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (user_id, program_id, log_id, date_str, exercise_key(ex["exercise_id"], ex["exercise_name"]),
-                 ex["exercise_id"], ex["exercise_name"], float(weight)),
+                 ex["exercise_id"], ex["exercise_name"], float(weight), 1 if int(row_id) in missed else 0),
             )
         return True
 
@@ -1669,7 +1672,7 @@ def get_weight_history(user_id: int, since: Optional[str] = None) -> Dict[str, L
         for r in conn.execute(query, params).fetchall():
             result.setdefault(r["exercise_key"], []).append(
                 {"date": r["workout_date"], "weight": r["weight"], "name": r["exercise_name"], "exercise_id": r["exercise_id"],
-                 "log_id": r["log_id"]}
+                 "log_id": r["log_id"], "missed": bool(r["missed"])}
             )
     return result
 
