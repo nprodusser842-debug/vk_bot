@@ -25,6 +25,8 @@
   var waitingSince = 0;
   var all = [];              // все сообщения, нужны чтобы показывать кнопки только у последнего ответа
   var timer = null;
+  var polling = false;       // запрос за новыми сообщениями уже идёт: второй параллельный не запускаем
+  var seen = {};             // id уже показанных сообщений: защита от дублей, если ответы на два опроса пересеклись
 
   function api(path, opts) {
     opts = opts || {};
@@ -121,11 +123,14 @@
 
   function poll() {
     clearTimeout(timer);
+    if (polling) return;   // текущий опрос сам назначит следующий
+    polling = true;
     api("/api/messages?after=" + lastId).then(function (r) { return r.json(); }).then(function (data) {
-      var fresh = data.messages || [];
+      var fresh = (data.messages || []).filter(function (m) { return !seen[m.id]; });
       if (fresh.length) {
         var incoming = [];
         fresh.forEach(function (m) {
+          seen[m.id] = true;
           all.push(m);
           lastId = Math.max(lastId, m.id);
           if (m.direction === "out") { waiting = false; incoming.push(m); }
@@ -139,6 +144,7 @@
     }).catch(function () {
       statusEl.textContent = "нет связи…";
     }).then(function () {
+      polling = false;
       updateTyping();
       var delay = waiting ? 1500 : (document.hidden ? 15000 : 5000);
       timer = setTimeout(poll, delay);
