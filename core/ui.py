@@ -19,18 +19,20 @@ Button = Tuple[str, str]  # (подпись, стиль)
 class Keyboard:
     rows: Tuple[Tuple[Button, ...], ...]
     one_time: bool = True
+    menu: bool = False  # постоянное меню команд: в VK — клавиатура, в вебе — боковая панель (под сообщением не рисуется)
 
     @classmethod
-    def build(cls, rows: Sequence[Sequence[Button]], one_time: bool = True) -> "Keyboard":
-        return cls(tuple(tuple((str(label), str(style)) for label, style in row) for row in rows), one_time)
+    def build(cls, rows: Sequence[Sequence[Button]], one_time: bool = True, menu: bool = False) -> "Keyboard":
+        return cls(tuple(tuple((str(label), str(style)) for label, style in row) for row in rows), one_time, menu)
 
     def labels(self) -> List[str]:
         """Подписи всех кнопок подряд — ровно то, что пользователь может отправить нажатием."""
         return [label for row in self.rows for label, _ in row]
 
     def to_dict(self) -> Dict[str, Any]:
-        """Представление для веба и для хранения в БД."""
-        return {"one_time": self.one_time, "rows": [[{"label": l, "style": s} for l, s in row] for row in self.rows]}
+        """Представление для веба и для хранения в БД. У меню строк нет: веб показывает его боковой панелью."""
+        rows = [] if self.menu else [[{"label": l, "style": s} for l, s in row] for row in self.rows]
+        return {"one_time": self.one_time, "menu": self.menu, "rows": rows}
 
     def to_vk_json(self) -> str:
         """Клавиатура VK (импорт vk_api здесь, чтобы веб-часть работала и без этой библиотеки)."""
