@@ -1,0 +1,35 @@
+/* Боковая панель команд. Подключается после style.css и переопределяет раскладку .app. */
+body { display: flex; justify-content: center; }
+.app { margin: 0; flex: 1 1 760px; max-width: 760px; min-width: 0; }
+
+.side {
+  flex: 0 0 250px; width: 250px; height: 100dvh; overflow-y: auto;
+  padding: 14px 12px calc(14px + env(safe-area-inset-bottom));
+  background: var(--panel); border-left: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.side h2 { margin: 0 4px 6px; font-size: 18px; }
+.side .group { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.side .group-title { margin: 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.side .btn { width: 100%; text-align: left; padding: 9px 12px; font-size: 15px; }
+
+.menu-toggle { display: none; }
+.top .account ~ .menu-toggle { margin-left: 0; }
+.top .account[hidden] ~ .menu-toggle { margin-left: auto; }
+.backdrop { display: none; }
+
+/* Узкие экраны: панель выезжает справа по кнопке «Команды» */
+@media (max-width: 899px) {
+  .menu-toggle { display: inline-flex; }
+  .side {
+    position: fixed; top: 0; right: 0; bottom: 0; z-index: 20;
+    width: min(82vw, 300px); flex: none;
+    padding-top: calc(14px + env(safe-area-inset-top));
+    transform: translateX(100%); visibility: hidden;
+    transition: transform .2s ease, visibility 0s linear .2s;
+    box-shadow: -8px 0 24px rgba(0, 0, 0, .2);
+  }
+  .side.open { transform: none; visibility: visible; transition: transform .2s ease; }
+  .backdrop.open { display: block; position: fixed; inset: 0; z-index: 19; background: rgba(0, 0, 0, .4); }
+}
+@media (prefers-reduced-motion: reduce) { .side, .side.open { transition: none; } }

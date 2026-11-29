@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from core import coach, docs, generator, llm, reminders, technique, tzutil, variants
 from db import database as db
-from handlers import changes, lifecycle, onboarding
+from handlers import changes, lifecycle, menu, onboarding
 
 log = logging.getLogger("trainer-bot.router")
 
@@ -42,23 +42,24 @@ HELP_TEXT = (
     "Я уточню, что понял, и пересоберу программу: базу и рабочие веса сохраню.\n"
     "• Отчёт не в тренировочный день по расписанию? Я спрошу, за какую тренировку он, — так веса растут честно.\n"
     "• Примерно раз в 8 недель я сам предложу обновить программу, чтобы нагрузка оставалась свежей.\n\n"
-    "Команды:\n"
-    "/my_program — моя программа и текущие веса\n"
-    "/next_workout (или /next) — только ближайшая тренировка с текущими весами\n"
-    "/generate — составить новую программу (заменит текущую)\n"
-    "/technique — техника упражнения (список из твоей программы, номер или название)\n"
-    "/adjust — пожелание по корректировке программы (или просто «Правка: ...»)\n"
-    "/update — сменить цель, вес, дни, сплит, добавить спорт (или «Условия: ...»)\n"
-    "/refresh — обновить программу для разнообразия (базу и веса сохраню)\n"
-    "/rollback — вернуть прежнюю версию программы\n"
-    "/exclusions — упражнения, которые я не ставлю; /include N — вернуть упражнение\n"
-    "/reset — заново пройти анкету\n"
-    "/schedule — изменить дни и длительность тренировок\n"
-    "/reminders_off — выключить напоминания о тренировках\n"
-    "/reminders_on — включить напоминания о тренировках обратно\n"
-    "/timezone — часовой пояс для напоминаний (например, /timezone Екатеринбург)\n"
+    "Команды (английские названия тоже работают):\n"
+    "/программа — моя программа и текущие веса (/my_program)\n"
+    "/следующая — только ближайшая тренировка с текущими весами (/next_workout, /next)\n"
+    "/новая — составить новую программу, заменит текущую (/generate)\n"
+    "/техника — техника упражнения: список из твоей программы, номер или название (/technique)\n"
+    "/правка — пожелание по корректировке программы, или просто «Правка: ...» (/adjust)\n"
+    "/условия — сменить цель, вес, дни, сплит, добавить спорт, или «Условия: ...» (/update)\n"
+    "/обновить — обновить программу для разнообразия, базу и веса сохраню (/refresh)\n"
+    "/откат — вернуть прежнюю версию программы (/rollback)\n"
+    "/исключения — упражнения, которые я не ставлю; /вернуть N — вернуть упражнение (/exclusions, /include N)\n"
+    "/сброс — заново пройти анкету (/reset)\n"
+    "/расписание — изменить дни и длительность тренировок (/schedule)\n"
+    "/напоминания_выкл — выключить напоминания о тренировках (/reminders_off)\n"
+    "/напоминания_вкл — включить напоминания обратно (/reminders_on)\n"
+    "/пояс — часовой пояс для напоминаний, например «/пояс Екатеринбург» (/timezone)\n"
     "/web — как открыть веб-версию; /web_logout — закрыть все входы с сайта\n"
-    "/help — эта подсказка"
+    "/меню — кнопки с командами\n"
+    "/помощь — эта подсказка (/help)"
 )
 REPORT_HINT = (
     "Не похоже на отчёт о тренировке. Пришли упражнения с весами, например «Жим 80 3х8, присед 90 3х6», "
@@ -244,7 +245,8 @@ def _generate_program(user_id: int, now: datetime.datetime, send: Send, send_fil
         + (f"{review}\n\n" if review else "")
         + "Рабочие веса мы подберём по твоим первым отчётам: после тренировки пришли, что и с каким весом ты сделал.\n\n"
         "Хочешь что-то поменять в программе — напиши «Правка: ...», например «Правка: больше внимания плечам». "
-        "Подсказка по командам — /help."
+        "Подсказка по командам — /help.",
+        menu.MENU_KEYBOARD,
     )
     _deliver_doc(
         coach.program_document(saved), send_file, send,
@@ -384,8 +386,10 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
                 if not enabled else
                 "🔔 Напоминания о тренировках включены: вечером накануне и утром в день тренировки."
             )
+    elif cmd == "/menu":
+        send(menu.MENU_TEXT, menu.MENU_KEYBOARD)
     else:
-        send(HELP_TEXT)
+        send(HELP_TEXT, menu.MENU_KEYBOARD)
 
 
 def _timezone_command(user_id: int, arg: str, now: datetime.datetime, send: Send) -> None:
@@ -410,7 +414,7 @@ def _timezone_command(user_id: int, arg: str, now: datetime.datetime, send: Send
 
 def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     """Обрабатывает одно входящее сообщение. now — время в часовом поясе бота; send_file — отправка Word-файла."""
-    text = (text or "").strip()
+    text = menu.normalize_command((text or "").strip())   # «/программа» -> «/my_program»
     low = text.lower()
 
     if low == "/reset":
@@ -427,8 +431,12 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
     user = db.get_or_create_user(user_id)
     _sync_variants(user_id, now)
 
+    if user["fsm_state"] == "ACTIVE":
+        text = menu.normalize_label(text)   # нажатие кнопки меню («📋 Моя программа») -> команда
+        low = text.lower()
+
     if low in ("/help", "помощь") and user["fsm_state"] == "ACTIVE":
-        send(HELP_TEXT)
+        send(HELP_TEXT, menu.MENU_KEYBOARD)
         return
 
     # 0. Ответ на вопрос бота (подтверждение смены условий, обновление программы, день отчёта)
