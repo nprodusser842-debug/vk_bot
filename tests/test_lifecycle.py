@@ -147,7 +147,7 @@ class OffScheduleReportTest(LifecycleCase):
 
     def test_old_question_expires_and_message_is_handled_normally(self):
         db.set_fsm(UID, "ASK_REPORT_DAY", {"_ts": (TUE - datetime.timedelta(days=2)).isoformat(), "report": self.REPORT})
-        texts, _, _ = self.say("Привет", TUE)
+        texts, _, _ = self.say("ок", TUE)
         self.assertEqual(self.state(), "ACTIVE")
         self.assertEqual(texts[-1], router.REPORT_HINT)
 

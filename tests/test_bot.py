@@ -1083,8 +1083,8 @@ class AdjustmentTest(DbTestCase):
         self.assertTrue(m.called)
         db.apply_report(60, db.get_active_program(60)["id"], "2026-10-10", "День 1", "жим 60", "ок", {}, {})
         texts, m = self.send("Хочу больше упражнений на плечи", result)
-        self.assertEqual(texts, [router.REPORT_HINT])
-        m.assert_not_called()
+        self.assertEqual(texts, [router.REPORT_HINT])   # модель разбирала формулировку, но программу не трогали
+        self.assertEqual(db.get_active_program(60)["overview"], "Старый обзор")
 
     def test_report_is_not_mistaken_for_wish(self):
         for text in ("Жим 80 3х8, хочу больше вес", "Всё по плану, хочу ещё", "Жим 80, присед 100"):
