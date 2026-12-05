@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from core import coach, docs, generator, llm, reminders, technique, tzutil, variants
 from db import database as db
-from handlers import changes, lifecycle, menu, onboarding
+from handlers import changes, intents, lifecycle, menu, onboarding
 
 log = logging.getLogger("trainer-bot.router")
 
@@ -30,6 +30,8 @@ RATE_LIMIT_WINDOW = 60.0   # ... за столько секунд от одно�
 
 HELP_TEXT = (
     "Я — AI-тренер. Как мной пользоваться:\n"
+    "• Командам не обязательно быть точными: пиши обычными словами — «покажи технику жима», «что у меня завтра», "
+    "«замени упражнение», «выключи напоминания». Если не пойму, переспрошу.\n"
     "• После тренировки пришли отчёт: упражнения и веса, например «Жим 80 3х8, присед 90 3х6» "
     "или «Всё по плану». Я проверю отчёт и пересчитаю веса на следующую тренировку.\n"
     "• Если пропустил тренировку — так и напиши.\n"
@@ -83,6 +85,10 @@ ADJUST_HINT = (
     "• «Правка: убери жим стоя, болит плечо»\n"
     "• «Правка: сделай тренировки короче»\n"
     "Я учту пожелание, если оно безопасно, укладывается во время и не ломает баланс мышц."
+)
+ADJUST_PREFIX_HINT = (
+    "Похоже, ты хочешь изменить программу. Чтобы я ничего не поменял случайно, напиши пожелание с префиксом, "
+    "например: «Правка: {request}»."
 )
 DAILY_LIMIT_TEXT = "На сегодня лимит обращений к тренеру исчерпан. Попробуй завтра."
 GENERIC_ERROR_TEXT = "⚠️ Что-то пошло не так на моей стороне. Попробуй ещё раз через минуту."
@@ -392,6 +398,45 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
         send(HELP_TEXT, menu.MENU_KEYBOARD)
 
 
+def _has_workouts(user_id: int) -> bool:
+    """По текущей программе уже есть отчёты о тренировках."""
+    prog = db.get_active_program(user_id)
+    return bool(prog and db.get_last_log(user_id, program_id=prog["id"]) is not None)
+
+
+# без программы обычными словами работают только команды, которым программа не нужна
+_NO_PROGRAM_INTENTS = {"/generate", "/help", "/timezone", "/reminders_on", "/reminders_off", "/schedule"}
+
+
+def _run_intent(user_id: int, intent: intents.Intent, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
+    """Выполняет команду, понятую из свободной формулировки (правилами или моделью)."""
+    if intent.kind == intents.CLARIFY:
+        send(intent.arg)
+    elif intent.kind == intents.GREET:
+        send(intents.GREETING_TEXT, menu.MENU_KEYBOARD)
+    elif intent.kind == "/timezone":
+        _timezone_command(user_id, intent.arg, now, send)
+    elif intent.kind == "/technique":
+        prog = db.get_active_program(user_id)
+        reply = intents.technique_answer(intent.arg, prog) if intent.arg and not intent.arg.isdigit() else None
+        send(reply or technique.technique_reply(intent.arg, prog))
+    else:
+        _command(user_id, f"{intent.kind} {intent.arg}".strip(), now, send, send_file)
+
+
+def _llm_intent(user_id: int, text: str, now: datetime.datetime) -> Optional[intents.Intent]:
+    """Запасной разбор свободной формулировки моделью: правила ничего не поняли, а на отчёт сообщение не похоже."""
+    if len(text) > intents.MAX_LLM_TEXT or not re.search(r"[A-Za-zА-Яа-яЁё]{3}", text) or intents.is_smalltalk(text):
+        return None
+    if not _take_llm_slot(user_id, now.date().isoformat()):
+        return None
+    try:
+        return intents.classify_with_llm(text)
+    except (llm.LLMError, ValueError) as exc:
+        log.warning("Не удалось разобрать свободную формулировку: %s", exc)
+        return None
+
+
 def _timezone_command(user_id: int, arg: str, now: datetime.datetime, send: Send) -> None:
     """/timezone — показать пояс; /timezone <пояс> — сменить (по нему считаются «сегодня» и время напоминаний)."""
     if not arg:
@@ -461,6 +506,15 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
         lifecycle.start_profile_change(user_id, change_text, now, send, explicit=True)
         return
 
+    # 2c. Команда обычными словами: «покажи технику жима», «замени упражнение», «что у меня завтра»
+    intent = intents.detect(text)
+    if intent is not None:
+        if intent.kind in _NO_PROGRAM_INTENTS or db.get_active_program(user_id) is not None:
+            _run_intent(user_id, intent, now, send, send_file)
+        else:
+            send(coach.NO_PROGRAM_TEXT)   # а не пытаемся принять «покажи мою программу» за текст самой программы
+        return
+
     # 3. Нет программы (например, генерация не удалась): принимаем программу текстом
     if db.get_active_program(user_id) is None:
         if len(text) >= onboarding.MIN_PROGRAM_LEN:
@@ -488,6 +542,15 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
         send("Пришли отчёт текстом: что и с какими весами ты сделал.")
         return
     if not looks_like_report(text):
+        # правила не поняли — пробуем модель (если смену условий модель уже разбирала выше, второй раз не спрашиваем)
+        intent = None if lifecycle.looks_like_profile_change(text) else _llm_intent(user_id, text, now)
+        if intent is not None:
+            if intent.kind == "/adjust" and _has_workouts(user_id):
+                # правило «без префикса — только до первой тренировки» действует и для догадки модели
+                send(ADJUST_PREFIX_HINT.format(request=(intent.arg or text)[:120]))
+                return
+            _run_intent(user_id, intent, now, send, send_file)
+            return
         send(REPORT_HINT)
         return
     # Защита от «накрутки»: отчёт не в тренировочный день нужно привязать к тренировке по расписанию
