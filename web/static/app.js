@@ -64,6 +64,42 @@
     return log.scrollHeight - log.scrollTop - log.clientHeight < 120;
   }
 
+  // Текст сообщения: ссылки кликабельные, а гифки с техникой показываются прямо в чате (не загрузилась — остаётся ссылка)
+  function appendRich(box, text, stick) {
+    var parts = window.Rich ? window.Rich.splitRich(text) : [{ type: "text", value: text }];
+    var images = [];
+    parts.forEach(function (p) {
+      if (p.type === "link") {
+        var a = document.createElement("a");
+        a.className = "ext";
+        a.href = p.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = p.image ? "открыть гифку ↗" : p.url;
+        box.appendChild(a);
+        if (p.image) images.push(p.url);
+      } else {
+        box.appendChild(document.createTextNode(p.value));
+      }
+    });
+    images.forEach(function (url) { box.appendChild(gifPreview(url, stick)); });
+  }
+
+  function gifPreview(url, stick) {
+    var link = document.createElement("a");
+    link.className = "gif";
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    var img = document.createElement("img");
+    img.alt = "Техника упражнения";
+    img.addEventListener("error", function () { link.remove(); });
+    img.addEventListener("load", function () { if (stick) log.scrollTop = log.scrollHeight; });
+    img.src = url;
+    link.appendChild(img);
+    return link;
+  }
+
   function render() {
     var stick = nearBottom();
     log.textContent = "";
@@ -71,7 +107,7 @@
     all.forEach(function (m) {
       var box = document.createElement("div");
       box.className = "msg " + (m.direction === "in" ? "in" : "out");
-      box.appendChild(document.createTextNode(m.text));
+      appendRich(box, m.text, stick);
       if (m.has_file) {
         var a = document.createElement("a");
         a.className = "file";
