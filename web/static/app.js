@@ -75,7 +75,8 @@
         a.href = p.url;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = p.image ? "открыть гифку ↗" : p.url;
+        a.textContent = p.image ? "открыть гифку ↗" : (p.label || p.url);
+        a.title = p.url;
         box.appendChild(a);
         if (p.image) images.push(p.url);
       } else {
