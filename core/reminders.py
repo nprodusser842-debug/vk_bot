@@ -29,6 +29,9 @@ MORNING_HOUR = int(os.getenv("REMINDER_MORNING_HOUR", "8"))
 
 def _minutes_hint(user_id: int, weekday: int) -> str:
     profile = db.get_user_profile(user_id) or {}
+    rng = (profile.get("session_ranges_by_day") or {}).get(weekday)
+    if rng:
+        return f", около {rng[0]}–{rng[1]} мин"
     minutes = (profile.get("session_minutes_by_day") or {}).get(weekday) or profile.get("session_minutes")
     return f", около {minutes} мин" if minutes else ""
 
