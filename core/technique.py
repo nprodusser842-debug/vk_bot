@@ -7,6 +7,7 @@
 
 import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote_plus
 
 from core import balance, exercise_videos, exercises_db
 
@@ -393,6 +394,13 @@ def video_url(ex_id: Optional[str]) -> Optional[str]:
     return url if isinstance(url, str) and url.startswith(("https://", "http://")) else None
 
 
+def video_search_url(lib: Dict[str, Any]) -> str:
+    """Поиск видео по технике упражнения на YouTube: ролики по запросу «<название> техника выполнения»."""
+    name = re.sub(r"\s*\([^)]*\)", "", lib["name"]).strip()
+    name = re.sub(r"\s+на\s+горизонтальной\s+скамье", "", name)   # так запрос короче; наклон скамьи (важное отличие) остаётся
+    return "https://www.youtube.com/results?search_query=" + quote_plus(f"{name} техника выполнения")
+
+
 def video_url_for(ex: Dict[str, Any]) -> Optional[str]:
     """Ссылка для упражнения программы (по id или по точному названию из библиотеки)."""
     lib = balance.library_exercise(ex)
@@ -443,6 +451,7 @@ def format_technique(lib: Dict[str, Any]) -> str:
     note = exercise_videos.VIDEO_NOTES.get(lib["id"])
     if url and note:
         lines.append(note)
+    lines.append(f"🔎 Больше видео по технике: {video_search_url(lib)}")
     lines += ["", DISCLAIMER]
     return "\n".join(lines)
 

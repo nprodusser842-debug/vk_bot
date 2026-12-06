@@ -20,6 +20,14 @@
     return !!u && u.protocol === "https:" && IMG_HOSTS.indexOf(u.hostname) !== -1 && IMG_RE.test(u.pathname);
   }
 
+  // Подпись ссылки в чате: короткие адреса показываем целиком, длинные (поиск, параметры) — только сайт
+  function shortLabel(url) {
+    var u = parseUrl(url);
+    var bare = url.replace(/^https?:\/\//, "");
+    if (!u || bare.length <= 40) return bare;
+    return u.hostname.replace(/^www\./, "") + "/…";
+  }
+
   function splitRich(text) {
     text = String(text == null ? "" : text);
     var parts = [], pos = 0, m;
@@ -28,7 +36,7 @@
       var url = m[0].replace(/[.,;:!?)\]»”]+$/, "");   // знаки препинания в конце фразы — не часть ссылки
       if (!parseUrl(url)) continue;
       if (m.index > pos) parts.push({ type: "text", value: text.slice(pos, m.index) });
-      parts.push({ type: "link", url: url, image: isInlineImage(url) });
+      parts.push({ type: "link", url: url, image: isInlineImage(url), label: shortLabel(url) });
       pos = m.index + url.length;
       URL_RE.lastIndex = pos;
     }
