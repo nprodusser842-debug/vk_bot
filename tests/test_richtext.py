@@ -25,7 +25,8 @@ class RichTextTest(unittest.TestCase):
     def test_technique_message_gets_clickable_gif_link(self):
         parts = self.split(f"🎯 Жим\\n\\n• держи лопатки\\n\\n🎞 Как выполнять: {GIF}\\nНа гифке — близкий вариант.".replace("\\n", "\n"))
         self.assertEqual([p["type"] for p in parts], ["text", "link", "text"])
-        self.assertEqual(parts[1], {"type": "link", "url": GIF, "image": True})
+        self.assertEqual(parts[1]["url"], GIF)
+        self.assertTrue(parts[1]["image"])
         self.assertTrue(parts[0]["value"].endswith("Как выполнять: "))
         self.assertTrue(parts[2]["value"].startswith("\nНа гифке"))
 
@@ -35,6 +36,14 @@ class RichTextTest(unittest.TestCase):
         self.assertEqual([p["url"] for p in links], ["https://youtu.be/abc123", "https://example.com/a"])
         self.assertFalse(any(p["image"] for p in links))
         self.assertEqual(parts[-1], {"type": "text", "value": ")."})   # знаки препинания остались текстом
+
+    def test_long_links_get_short_label(self):
+        search = "https://www.youtube.com/results?search_query=%D0%96%D0%B8%D0%BC+%D1%82%D0%B5%D1%85%D0%BD%D0%B8%D0%BA%D0%B0"
+        link = [p for p in self.split(f"🔎 Больше видео: {search}") if p["type"] == "link"][0]
+        self.assertEqual(link["url"], search)
+        self.assertEqual(link["label"], "youtube.com/…")
+        short = [p for p in self.split("Смотри https://youtu.be/abc123") if p["type"] == "link"][0]
+        self.assertEqual(short["label"], "youtu.be/abc123")
 
     def test_images_only_from_trusted_hosts_over_https(self):
         self.assertTrue(run_js(f"R.isInlineImage({json.dumps(GIF)})"))
