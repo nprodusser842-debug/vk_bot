@@ -105,6 +105,7 @@ def init_db():
             session_minutes INTEGER,               -- Средняя желаемая длительность тренировки, минут (сводно)
             training_days TEXT DEFAULT '[]',       -- JSON-массив дней недели (0=Пн ... 6=Вс), нужен для напоминаний
             session_minutes_by_day TEXT DEFAULT '{}', -- JSON {"0": 60, "2": 45, ...}: длительность по дням, если отличается
+            session_ranges_by_day TEXT DEFAULT '{}', -- JSON {"0": [90, 120]}: длительность диапазоном (в minutes_by_day — его середина)
             split_preference TEXT,                 -- 'full_body' | 'upper_lower' | 'ppl' | 'bro_split' | NULL
             base_lifts TEXT DEFAULT '{}',          -- JSON с известными рабочими весами/повторами ключевых движений
             base_lifts_text TEXT,                  -- Как атлет описал свои показатели своими словами
@@ -341,6 +342,7 @@ def init_db():
         _ensure_column(cursor, "profiles", "base_lifts_text", "TEXT")
         _ensure_column(cursor, "profiles", "training_days", "TEXT DEFAULT '[]'")
         _ensure_column(cursor, "profiles", "session_minutes_by_day", "TEXT DEFAULT '{}'")
+        _ensure_column(cursor, "profiles", "session_ranges_by_day", "TEXT DEFAULT '{}'")
         _ensure_column(cursor, "profiles", "weights_range", "TEXT DEFAULT '{}'")
         _ensure_column(cursor, "profiles", "weights_range_text", "TEXT")
         _ensure_column(cursor, "profiles", "reminders_enabled", "INTEGER DEFAULT 1")
@@ -863,6 +865,10 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
     session_minutes_by_day_json = json.dumps(
         {str(k): v for k, v in (profile_data.get("session_minutes_by_day") or {}).items()}, ensure_ascii=False
     )
+    session_ranges_json = json.dumps(
+        {str(k): [int(v[0]), int(v[1])] for k, v in (profile_data.get("session_ranges_by_day") or {}).items()},
+        ensure_ascii=False,
+    )
     weights_range_json = json.dumps(profile_data.get("weights_range") or {}, ensure_ascii=False)
     muscle_focus_json = json.dumps(profile_data.get("muscle_focus") or [], ensure_ascii=False)
     muscle_skip_json = json.dumps(profile_data.get("muscle_skip") or [], ensure_ascii=False)
@@ -940,6 +946,8 @@ def finish_onboarding(user_id: int, profile_data: Dict[str, Any], equipment_tags
         # Анкета пройдена заново: «другие нагрузки» теперь описаны текстом, прежний структурный список спорта неактуален
         conn.execute("UPDATE profiles SET sports_load = '[]' WHERE user_id = ?", (user_id,))
 
+        conn.execute("UPDATE profiles SET session_ranges_by_day = ? WHERE user_id = ?", (session_ranges_json, user_id))
+
         # Места по дням недели (смешанные программы); у анкеты с одним местом это просто «все дни — одно место»
         conn.execute(
             "UPDATE profiles SET locations_by_day = ? WHERE user_id = ?",
@@ -987,6 +995,9 @@ def get_user_profile(user_id: int) -> Optional[Dict[str, Any]]:
         res["training_days"] = sorted({int(d) for d in _loads(res.get("training_days"), [])})
         minutes_by_day = _loads(res.get("session_minutes_by_day"), {})
         res["session_minutes_by_day"] = {int(k): int(v) for k, v in minutes_by_day.items()}
+        res["session_ranges_by_day"] = {
+            int(k): (int(v[0]), int(v[1])) for k, v in _loads(res.get("session_ranges_by_day"), {}).items()
+        }
         res["locations_by_day"] = {int(k): v for k, v in _clean_locations_by_day(_loads(res.get("locations_by_day"), {})).items()}
         res["weights_range"] = _loads(res.get("weights_range"), {})
         res["raw_weights_range"] = res.get("weights_range_text")
@@ -1068,9 +1079,12 @@ def save_schedule(
     days: List[int],
     minutes_by_day: Dict[int, int],
     locations_by_day: Optional[Dict[int, str]] = None,
+    ranges_by_day: Optional[Dict[int, Any]] = None,
 ) -> None:
     """
     Меняет расписание тренировок в уже существующем профиле (дни недели 0=Пн..6=Вс + минуты по дням).
+    ranges_by_day — длительность диапазоном {день: (от, до)}. Если не передано, прежний диапазон дня сохраняется, пока
+    не изменилось число минут этого дня; пустой словарь снимает все диапазоны.
     locations_by_day — место каждого дня. Если не передано, дни, которые уже были в расписании, сохраняют своё место,
     а новые получают самое частое место атлета.
     """
@@ -1079,8 +1093,15 @@ def save_schedule(
     avg = round(sum(minutes.values()) / len(minutes)) if minutes else None
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT location_type, locations_by_day FROM profiles WHERE user_id = ?", (user_id,)
+            "SELECT location_type, locations_by_day, session_minutes_by_day, session_ranges_by_day "
+            "FROM profiles WHERE user_id = ?", (user_id,)
         ).fetchone()
+        if ranges_by_day is None:
+            old_minutes = _loads(row["session_minutes_by_day"], {}) if row else {}
+            old_ranges = _loads(row["session_ranges_by_day"], {}) if row else {}
+            ranges = {d: r for d, r in old_ranges.items() if int(d) in days and old_minutes.get(d) == minutes.get(d)}
+        else:
+            ranges = {str(d): [int(r[0]), int(r[1])] for d, r in ranges_by_day.items() if int(d) in days}
         old_by_day = _clean_locations_by_day(_loads(row["locations_by_day"], {})) if row else {}
         if locations_by_day is not None:
             chosen = _clean_locations_by_day(locations_by_day)
@@ -1096,8 +1117,9 @@ def save_schedule(
         conn.execute(
             "UPDATE profiles SET training_days = ?, session_minutes_by_day = ?, days_per_week = ?, "
             "session_minutes = ?, locations_by_day = ?, location_type = COALESCE(?, location_type), "
-            "updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
-            (json.dumps(days), json.dumps(minutes), len(days), avg, json.dumps(chosen), location_type, user_id),
+            "session_ranges_by_day = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+            (json.dumps(days), json.dumps(minutes), len(days), avg, json.dumps(chosen), location_type,
+             json.dumps(ranges), user_id),
         )
 
 

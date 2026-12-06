@@ -114,13 +114,23 @@ def validate_changes(raw: Any, profile: Dict[str, Any]) -> Dict[str, Any]:
             days = list(onboarding.AUTO_SCHEDULE_DAYS[int(per_week)])
     minutes = _num(raw.get("session_minutes"))
     minutes = int(minutes) if minutes and 20 <= minutes <= 240 else None
+    minutes_max = _num(raw.get("session_minutes_max"))
+    minutes_max = int(minutes_max) if minutes and minutes_max and minutes + 5 <= minutes_max <= 240 else None
     if days or minutes:
         cur_days = profile.get("training_days") or []
         new_days = days or cur_days
         base_minutes = profile.get("session_minutes") or onboarding.DEFAULT_SESSION_MINUTES
-        by_day = {d: (minutes or (profile.get("session_minutes_by_day") or {}).get(d) or base_minutes) for d in new_days}
-        if new_days and (new_days != cur_days or by_day != (profile.get("session_minutes_by_day") or {})):
+        # диапазон («90-120 минут»): для расчётов — его середина, сам диапазон сохраняется и показывается как есть
+        new_range = (minutes, minutes_max) if minutes_max else None
+        minutes_value = round((minutes + minutes_max) / 2) if minutes_max else minutes
+        by_day = {d: (minutes_value or (profile.get("session_minutes_by_day") or {}).get(d) or base_minutes) for d in new_days}
+        ranges = {d: new_range for d in new_days} if new_range else {}
+        cur_ranges = profile.get("session_ranges_by_day") or {}
+        if new_days and (new_days != cur_days or by_day != (profile.get("session_minutes_by_day") or {})
+                         or (minutes and ranges != cur_ranges)):
             changes["schedule"] = {"days": new_days, "minutes_by_day": by_day}
+            if minutes:   # длительность названа явно — прежние диапазоны заменяются новым (или снимаются)
+                changes["schedule"]["ranges_by_day"] = ranges
 
     split = raw.get("split_preference")
     if split in SPLIT_LABELS and split != profile.get("split_preference"):
@@ -227,7 +237,7 @@ def describe_changes(changes: Dict[str, Any], profile: Dict[str, Any]) -> List[s
         lines.append(f"Вес: {profile.get('weight') or '?'} → {changes['weight']:g} кг")
     if "schedule" in changes:
         sch = changes["schedule"]
-        lines.append(f"Расписание: {onboarding.format_schedule_short({'days': sch['days'], 'minutes_by_day': sch['minutes_by_day']})}"
+        lines.append(f"Расписание: {onboarding.format_schedule_short({'days': sch['days'], 'minutes_by_day': sch['minutes_by_day'], 'ranges_by_day': sch.get('ranges_by_day')})}"
                      f" ({len(sch['days'])} дн. в неделю; было {len(profile.get('training_days') or []) or profile.get('days_per_week') or '?'})")
     if "split_preference" in changes:
         lines.append(f"Сплит: {SPLIT_LABELS[changes['split_preference']]}")
@@ -276,7 +286,8 @@ def apply_changes(user_id: int, changes: Dict[str, Any]) -> Optional[str]:
     if fields:
         db.update_profile_fields(user_id, fields)
     if "schedule" in changes:
-        db.save_schedule(user_id, changes["schedule"]["days"], changes["schedule"]["minutes_by_day"])
+        db.save_schedule(user_id, changes["schedule"]["days"], changes["schedule"]["minutes_by_day"],
+                         ranges_by_day=changes["schedule"].get("ranges_by_day"))
     return profile.get("goal")
 
 

@@ -109,6 +109,10 @@ def _restore_changes(raw: Dict[str, Any]) -> Dict[str, Any]:
             "days": [int(d) for d in sch.get("days", [])],
             "minutes_by_day": {int(k): int(v) for k, v in (sch.get("minutes_by_day") or {}).items()},
         }
+        if "ranges_by_day" in sch:   # ключ есть, даже пустой: «диапазонов нет» отличается от «не менялось»
+            result["schedule"]["ranges_by_day"] = {
+                int(k): (int(v[0]), int(v[1])) for k, v in (sch.get("ranges_by_day") or {}).items()
+            }
     return result
 
 
