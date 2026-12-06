@@ -408,12 +408,21 @@ def _reprompt(state: str, draft: dict) -> Response:
     return msg, get_step_keyboard(state, draft)
 
 
+def minutes_label(minutes: int, rng: Optional[tuple] = None) -> str:
+    """«90–120» для диапазона, «60» для обычного времени."""
+    return f"{rng[0]}–{rng[1]}" if rng else str(minutes)
+
+
 def format_schedule_short(schedule: dict) -> str:
-    """«Пн, Ср, Пт (~60 мин)» или «Пн 90 мин, Ср 60 мин», если время по дням разное."""
+    """«Пн, Ср, Пт (~60 мин)», «Пн, Ср (90–120 мин)» или «Пн 90–120 мин, Ср 60 мин», если время по дням разное."""
     by_day = schedule["minutes_by_day"]
-    if len(set(by_day.values())) > 1:
-        return ", ".join(f"{WEEKDAY_SHORT_RU[d]} {m} мин" for d, m in sorted(by_day.items()))
-    return f"{', '.join(WEEKDAY_SHORT_RU[d] for d in schedule['days'])} (~{next(iter(by_day.values()))} мин)"
+    ranges = schedule.get("ranges_by_day") or {}
+    labels = {d: minutes_label(m, ranges.get(d)) for d, m in by_day.items()}
+    if len(set(labels.values())) > 1:
+        return ", ".join(f"{WEEKDAY_SHORT_RU[d]} {labels[d]} мин" for d in sorted(by_day))
+    first = next(iter(by_day))
+    approx = "" if ranges.get(first) else "~"
+    return f"{', '.join(WEEKDAY_SHORT_RU[d] for d in schedule['days'])} ({approx}{labels[first]} мин)"
 
 
 def _after_schedule(user_id: int, draft: dict, ack: str) -> Response:
@@ -605,6 +614,36 @@ def parse_duration(text: str) -> Optional[int]:
     return minutes
 
 
+_DURATION_RANGE_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:-|–|—|−|до)\s*(\d+(?:\.\d+)?)(?![\d.])")
+
+
+def parse_duration_range(text: str) -> Optional[Tuple[int, int]]:
+    """
+    Длительность диапазоном: «90-120 мин», «от 90 до 120», «1-1.5 часа» -> (90, 120) / (60, 90).
+    Диапазон должен быть минутами: не меньше 15 и не больше 240, верхняя граница больше нижней хотя бы на 5
+    (так «18-20» — время суток, а «3-4 дня» — частота — диапазоном длительности не считаются).
+    """
+    low = re.sub(r"(?<=\d),(?=\d)", ".", _norm(text))   # «1,5» -> «1.5»; запятая-разделитель («90-120, Ср 60») остаётся
+    hours = bool(re.search(r"час", low))
+    for m in _DURATION_RANGE_RE.finditer(low):
+        a, b = float(m.group(1)), float(m.group(2))
+        if hours:
+            a, b = a * 60, b * 60
+        lo, hi = int(round(a)), int(round(b))
+        if 15 <= lo and hi <= 240 and hi - lo >= 5:
+            return lo, hi
+    return None
+
+
+def parse_duration_info(text: str) -> Optional[Tuple[int, Optional[Tuple[int, int]]]]:
+    """(минуты, диапазон | None): для диапазона минуты — его середина (для расчётов), сам диапазон сохраняется отдельно."""
+    rng = parse_duration_range(text)
+    if rng:
+        return int(round((rng[0] + rng[1]) / 2)), rng
+    minutes = parse_duration(text)
+    return (minutes, None) if minutes else None
+
+
 def _weekday_of(match: "re.Match") -> int:
     word = match.group(0)
     return WEEKDAY_ABBR[word] if word in WEEKDAY_ABBR else WEEKDAY_PREFIX[word[:4]]
@@ -618,7 +657,8 @@ def parse_schedule(text: str) -> Optional[dict]:
     Понимает: «Пн 90, Ср 60, Пт 45» (у каждого дня своё время, запятые не обязательны),
     «Пн, Ср, Пт по 60 минут», «Пн-Пт 45 мин», «по часу: вт, чт» и — если дни не названы —
     просто количество: «3 дня в неделю, 60 минут» (дни разносятся по неделе автоматически).
-    Если время не указано нигде, ставится 60 минут.
+    Если время не указано нигде, ставится 60 минут. Время можно указать диапазоном («Пн, Ср по 90-120 минут»): тогда в
+    результате есть "ranges_by_day": {день: (от, до)}, а в minutes_by_day — середина диапазона.
     """
     low = _norm(text)
 
@@ -627,35 +667,50 @@ def parse_schedule(text: str) -> Optional[dict]:
     if range_m:
         start, end = WEEKDAY_ABBR[range_m.group(1)], WEEKDAY_ABBR[range_m.group(2)]
         days = sorted(set(range(start, end + 1) if end >= start else list(range(start, 7)) + list(range(0, end + 1))))
-        minutes = parse_duration(low[range_m.end():]) or parse_duration(low[:range_m.start()]) or DEFAULT_SESSION_MINUTES
-        return {"days": days, "minutes_by_day": {d: minutes for d in days}}
+        info = parse_duration_info(low[range_m.end():]) or parse_duration_info(low[:range_m.start()])
+        minutes, rng = info if info else (DEFAULT_SESSION_MINUTES, None)
+        result = {"days": days, "minutes_by_day": {d: minutes for d in days}}
+        if rng:
+            result["ranges_by_day"] = {d: rng for d in days}
+        return result
 
     # Перечисление дней: время каждого дня — число сразу после него (до следующего дня недели)
     tokens = list(WEEKDAY_RE.finditer(low))
     if tokens:
-        loose = parse_duration(low[:tokens[0].start()])  # «по 60 минут: пн, ср»
-        own: Dict[int, Optional[int]] = {}
+        loose = parse_duration_info(low[:tokens[0].start()])  # «по 60 минут: пн, ср»
+        own: Dict[int, Optional[tuple]] = {}
         for i, m in enumerate(tokens):
             seg_end = tokens[i + 1].start() if i + 1 < len(tokens) else len(low)
-            own[_weekday_of(m)] = parse_duration(low[m.end():seg_end])
+            own[_weekday_of(m)] = parse_duration_info(low[m.end():seg_end])
         days = sorted(own)
         minutes_by_day: Dict[int, int] = {}
+        ranges_by_day: Dict[int, Tuple[int, int]] = {}
         for i, d in enumerate(days):
-            if own[d]:
-                minutes_by_day[d] = own[d]
-                continue
             right = next((own[x] for x in days[i + 1:] if own[x]), None)  # «Пн, Ср, Пт по 60» -> 60 всем
             left = next((own[x] for x in reversed(days[:i]) if own[x]), None)
-            minutes_by_day[d] = loose or right or left or DEFAULT_SESSION_MINUTES
-        return {"days": days, "minutes_by_day": minutes_by_day}
+            info = own[d] or loose or right or left
+            if info:
+                minutes_by_day[d] = info[0]
+                if info[1]:
+                    ranges_by_day[d] = info[1]
+            else:
+                minutes_by_day[d] = DEFAULT_SESSION_MINUTES
+        result = {"days": days, "minutes_by_day": minutes_by_day}
+        if ranges_by_day:
+            result["ranges_by_day"] = ranges_by_day
+        return result
 
     # Дни не названы: «3 дня в неделю, 60 минут»
     freq = parse_frequency(low)
     if freq:
-        without_freq = re.sub(r"\d+\s*(?:дн|раз)\w*", " ", low)
-        minutes = parse_duration(without_freq) or DEFAULT_SESSION_MINUTES
+        without_freq = re.sub(r"\d+\s*(?:[-–—]|до)\s*\d+\s*(?:дн|раз)\w*|\d+\s*(?:дн|раз)\w*", " ", low)   # и «3-4 дня»
+        info = parse_duration_info(without_freq)
+        minutes, rng = info if info else (DEFAULT_SESSION_MINUTES, None)
         days = AUTO_SCHEDULE_DAYS[freq]
-        return {"days": days, "minutes_by_day": {d: minutes for d in days}}
+        result = {"days": days, "minutes_by_day": {d: minutes for d in days}}
+        if rng:
+            result["ranges_by_day"] = {d: rng for d in days}
+        return result
 
     return None
 
@@ -921,8 +976,12 @@ def parse_mixed_schedule(text: str, place_list: list) -> Optional[dict]:
         cleaned = _LOC_RE.sub(" ", _DAYSET_RE.sub(" ", cleaned))
         # «4 дня в неделю» — это число дней, а не минуты: убираем, иначе оно усредняется с настоящей длительностью
         cleaned = re.sub(rf"{_NUM}\s*{_UNIT}(?:\s+в\s+недел\w*)?", " ", cleaned)
-        minutes = parse_duration(cleaned) or DEFAULT_SESSION_MINUTES
-        return {"days": days, "minutes_by_day": {d: minutes for d in days}, "locations_by_day": by_day}
+        info = parse_duration_info(cleaned)
+        minutes, rng = info if info else (DEFAULT_SESSION_MINUTES, None)
+        result = {"days": days, "minutes_by_day": {d: minutes for d in days}, "locations_by_day": by_day}
+        if rng:
+            result["ranges_by_day"] = {d: rng for d in days}
+        return result
     schedule = parse_schedule(text)
     if schedule is None:
         return None
@@ -1279,6 +1338,7 @@ def _handle_step(user_id: int, text: str, user_data: dict) -> Response:
 
         draft["training_days"] = schedule["days"]
         draft["session_minutes_by_day"] = {str(d): m for d, m in schedule["minutes_by_day"].items()}
+        draft["session_ranges_by_day"] = {str(d): list(r) for d, r in (schedule.get("ranges_by_day") or {}).items()}
         draft["days_per_week"] = len(schedule["days"])
         avg_minutes = round(sum(schedule["minutes_by_day"].values()) / len(schedule["minutes_by_day"]))
         draft["session_minutes"] = avg_minutes
@@ -1345,6 +1405,7 @@ def _handle_step(user_id: int, text: str, user_data: dict) -> Response:
                 db.set_fsm(user_id, "EDIT_DAY_LOCATIONS", {
                     "edit_days": schedule["days"],
                     "edit_minutes": {str(d): m for d, m in schedule["minutes_by_day"].items()},
+                    "edit_ranges": {str(d): list(r) for d, r in (schedule.get("ranges_by_day") or {}).items()},
                     "locations": places,
                 })
                 return day_locations_prompt(schedule["days"], places), get_step_keyboard("EDIT_DAY_LOCATIONS", {})
@@ -1355,13 +1416,15 @@ def _handle_step(user_id: int, text: str, user_data: dict) -> Response:
             if by_day is None:
                 return _reprompt(state, draft)
             schedule = {"days": days, "minutes_by_day": {int(k): int(v) for k, v in (draft.get("edit_minutes") or {}).items()}}
+            if draft.get("edit_ranges"):
+                schedule["ranges_by_day"] = {int(k): (int(v[0]), int(v[1])) for k, v in draft["edit_ranges"].items()}
 
         old = db.get_user_profile(user_id) or {}
         # Одно место — все дни там; места, в которых атлет бывает, закреплены анкетой
         if not by_day:
             by_day = {d: (places[0] if places else locations.primary_location(locations.locations_by_day(old))) for d in schedule["days"]}
         old_locations = locations.day_locations(old)
-        db.save_schedule(user_id, schedule["days"], schedule["minutes_by_day"], by_day)
+        db.save_schedule(user_id, schedule["days"], schedule["minutes_by_day"], by_day, schedule.get("ranges_by_day") or {})
         db.update_fsm_state(user_id, "ACTIVE", {})
         msg = f"✅ Расписание обновлено: {format_schedule_short(schedule)}.\n🔔 Напоминания придут по новым дням."
         if len(set(by_day.values())) > 1 or len(places) > 1:
