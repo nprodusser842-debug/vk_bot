@@ -101,34 +101,76 @@
     return link;
   }
 
+  var rendered = 0;   // сколько сообщений из all уже нарисовано: старые не перерисовываем, иначе пропадает выделенный текст
+
+  // идёт ли выделение текста в чате (на телефоне — долгое нажатие и маркеры): в это время не прокручиваем ленту сами
+  function selecting() {
+    var sel = window.getSelection && window.getSelection();
+    return !!sel && !sel.isCollapsed && !!sel.anchorNode && log.contains(sel.anchorNode);
+  }
+
+  function legacyCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";   // 16px: иначе iOS приближает страницу
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  // Копирование целого сообщения одной кнопкой: на телефоне выделять длинный текст маркерами неудобно
+  function copyText(text) {
+    function done(ok) { showToast(ok ? "Скопировано ✓" : "Не удалось скопировать. Выдели текст вручную."); }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(legacyCopy(text)); });
+    } else {
+      done(legacyCopy(text));   // сайт открыт без https — современный буфер обмена недоступен
+    }
+  }
+
+  function messageBox(m, stick) {
+    var box = document.createElement("div");
+    box.className = "msg " + (m.direction === "in" ? "in" : "out");
+    appendRich(box, m.text, stick);
+    if (m.has_file) {
+      var a = document.createElement("a");
+      a.className = "file";
+      a.href = "/api/files/" + m.id;
+      a.textContent = "📎 Скачать " + (m.file_name || "план.docx");
+      box.appendChild(document.createElement("br"));
+      box.appendChild(a);
+    }
+    var ts = document.createElement("span");
+    ts.className = "time";
+    var t = fmtTime(m.created_at);
+    if (t) ts.appendChild(document.createTextNode(t));
+    if (m.text) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "copy";
+      btn.textContent = "Копировать";
+      btn.setAttribute("aria-label", "Копировать сообщение");
+      btn.addEventListener("click", function () { copyText(m.text); });
+      ts.appendChild(btn);
+    }
+    box.appendChild(ts);
+    return box;
+  }
+
   function render() {
-    var stick = nearBottom();
-    log.textContent = "";
+    var stick = nearBottom() && !selecting();
+    var oldChoices = log.querySelector(".choices");
+    if (oldChoices) oldChoices.remove();
+    for (; rendered < all.length; rendered++) log.appendChild(messageBox(all[rendered], stick));
     var last = all[all.length - 1];
-    all.forEach(function (m) {
-      var box = document.createElement("div");
-      box.className = "msg " + (m.direction === "in" ? "in" : "out");
-      appendRich(box, m.text, stick);
-      if (m.has_file) {
-        var a = document.createElement("a");
-        a.className = "file";
-        a.href = "/api/files/" + m.id;
-        a.textContent = "📎 Скачать " + (m.file_name || "план.docx");
-        box.appendChild(document.createElement("br"));
-        box.appendChild(a);
-      }
-      var t = fmtTime(m.created_at);
-      if (t) {
-        var ts = document.createElement("span");
-        ts.className = "time";
-        ts.textContent = t;
-        box.appendChild(ts);
-      }
-      log.appendChild(box);
-      if (m === last && m.direction === "out" && m.keyboard && m.keyboard.rows.length) {
-        log.appendChild(renderChoices(m.keyboard));
-      }
-    });
+    if (last && last.direction === "out" && last.keyboard && last.keyboard.rows.length) {
+      log.appendChild(renderChoices(last.keyboard));
+    }
     startBox.hidden = all.length > 0;
     if (stick) log.scrollTop = log.scrollHeight;
   }
@@ -155,7 +197,7 @@
   function updateTyping() {
     if (waiting && Date.now() - waitingSince > 180000) waiting = false;
     typing.hidden = !waiting;
-    if (!typing.hidden) log.scrollTop = log.scrollHeight;
+    if (!typing.hidden && nearBottom() && !selecting()) log.scrollTop = log.scrollHeight;
   }
 
   function poll() {

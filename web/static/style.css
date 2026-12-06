@@ -44,7 +44,9 @@ dialog input:focus { border-color: var(--accent); }
 .msg a.ext { color: inherit; text-decoration: underline; overflow-wrap: anywhere; }
 .msg .gif { display: block; margin-top: 8px; }
 .msg .gif img { display: block; max-width: 100%; max-height: 340px; border-radius: 10px; background: var(--bg); }
-.msg .time { display: block; margin-top: 4px; font-size: 11px; opacity: .6; }
+.msg { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+.msg .time { display: block; margin-top: 4px; font-size: 11px; opacity: .6; -webkit-user-select: none; user-select: none; }
+.msg .copy { font: inherit; font-size: 12px; color: inherit; background: none; border: 0; padding: 6px 8px; margin: -6px 0 -6px 6px; cursor: pointer; text-decoration: underline; -webkit-user-select: none; user-select: none; }
 .file { display: inline-block; margin-top: 8px; padding: 8px 12px; border-radius: 10px; background: var(--bg); color: var(--accent); text-decoration: none; border: 1px solid var(--line); font-weight: 550; }
 .choices { align-self: flex-start; display: flex; flex-direction: column; gap: 8px; max-width: 86%; }
 .choices .row { display: flex; flex-wrap: wrap; gap: 8px; }
