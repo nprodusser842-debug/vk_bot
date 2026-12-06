@@ -77,7 +77,11 @@ def create_app(
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "same-origin"
-        resp.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'"
+        # картинки — только свои и гифки с техникой упражнений (core/exercise_videos.py); скрипты и всё остальное — только свои
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data: https://cdn.jsdelivr.net https://raw.githubusercontent.com; "
+            "frame-ancestors 'none'"
+        )
         if request.path.startswith("/api/"):
             resp.headers["Cache-Control"] = "no-store"
         new_token = g.get("new_token")

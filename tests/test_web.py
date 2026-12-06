@@ -53,6 +53,20 @@ class SessionTest(WebCase):
         static.close()
         resp.close()
 
+    def test_csp_allows_only_gif_hosts_for_images(self):
+        resp = self.client.get("/")
+        csp = resp.headers["Content-Security-Policy"]
+        resp.close()
+        self.assertIn("img-src 'self' data: https://cdn.jsdelivr.net https://raw.githubusercontent.com", csp)
+        self.assertNotIn("script-src", csp)                  # скрипты по-прежнему только свои (default-src 'self')
+        self.assertNotIn("unsafe-inline", csp)
+        from core import exercise_videos
+        self.assertTrue(exercise_videos.BASE_URL.startswith(("https://cdn.jsdelivr.net/", "https://raw.githubusercontent.com/")))
+        for name in ("richtext.js", "app.js"):
+            static = self.client.get("/static/" + name)
+            self.assertEqual(static.status_code, 200, name)
+            static.close()
+
     def test_me_creates_guest_account_with_httponly_cookie(self):
         resp = self.client.get("/api/me")
         info = resp.get_json()
