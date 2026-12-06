@@ -19,6 +19,7 @@ RU_COMMANDS = {
     "помощь": "/help",
     "справка": "/help",
     "меню": "/menu",
+    "назад": "/back",
     "программа": "/my_program",
     "моя_программа": "/my_program",
     "следующая": "/next_workout",

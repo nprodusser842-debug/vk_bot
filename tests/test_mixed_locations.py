@@ -155,7 +155,7 @@ class MixedOnboardingFlowTest(DbTestCase):
         sent = self.run_flow(UID, self.HEAD + [
             "Зал + улица", "Все", "Нет", "Пн, Ср, Пт по 60 минут", "2 дня зал, 1 день улица",
             "Стандартный набор ✅", "Составить мне с нуля 🤖"])
-        self.assertTrue(any("где ты тренируешься в каждый из этих дней" in m.lower() for m in sent))
+        self.assertTrue(any("где ты хочешь тренироваться в каждый из этих дней" in m.lower() for m in sent))
         self.assertTrue(any("Программа готова" in m for m in sent))
         profile = db.get_user_profile(UID)
         self.assertEqual(profile["location_type"], "mixed")
@@ -215,7 +215,7 @@ class MixedScheduleCommandTest(DbTestCase):
 
     def test_change_days_keeps_places_question(self):
         sent = self.run_flow(["/schedule", "Пн, Вт, Чт, Сб по 60 минут"])
-        self.assertIn("Где ты тренируешься в каждый из этих дней", sent[-1])
+        self.assertIn("Где ты хочешь тренироваться в каждый из этих дней", sent[-1])
         sent = self.run_flow(["зал 2, улица 2"])
         profile = db.get_user_profile(UID)
         self.assertEqual(sorted(profile["locations_by_day"].values()), ["gym", "gym", "street", "street"])

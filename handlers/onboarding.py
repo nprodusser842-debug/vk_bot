@@ -222,7 +222,7 @@ INJURIES_PROMPT = (
 )
 
 SCHEDULE_PROMPT = (
-    "📅 В какие дни недели ты тренируешься и сколько минут есть на каждую тренировку?\n"
+    "📅 В какие дни недели ты хочешь или планируешь тренироваться и сколько минут есть на каждую тренировку?\n"
     "• Время одинаковое: «Пн, Ср, Пт по 60 минут»\n"
     "• По-разному: «Пн 90, Ср 60, Пт 45»\n"
     "• Дни пока не знаешь: «3 дня в неделю, 60 минут» — разнесу по неделе сам.\n"
@@ -232,12 +232,12 @@ SCHEDULE_PROMPT = (
 AUTO_LOCATIONS_LABEL = "Распредели сам ✅"
 
 LOCATION_PROMPT = (
-    "Где ты тренируешься? Выбери одно место или совмести несколько — например, «Зал + улица»: "
-    "тогда дальше уточню, в какие дни где ты бываешь и сколько дней проводишь в каждом месте."
+    "Где ты хочешь или планируешь тренироваться? Выбери одно место или совмести несколько — например, «Зал + улица»: "
+    "тогда дальше уточню, в какие дни где ты будешь и сколько дней проводить в каждом месте."
 )
 
 SCHEDULE_MIXED_HINT = (
-    "\n\n📍 Ты выбрал несколько мест ({places}). Следом спрошу, где ты тренируешься в каждый из этих дней. "
+    "\n\n📍 Ты выбрал несколько мест ({places}). Следом спрошу, где ты хочешь тренироваться в каждый из этих дней. "
     "Если уже знаешь — можно сразу указать место у дня: «Пн зал 60, Ср улица 45, Пт дом 60», "
     "или количество: «2 дня зал, 1 день улица, по 60 минут»."
 )
@@ -268,11 +268,74 @@ def day_locations_prompt(days: list, place_list: list) -> str:
     shares = [len(days) // len(names) + (1 if i < len(days) % len(names) else 0) for i in range(len(names))]
     per_count = ", ".join(f"{_days_word(c)} {n}" for c, n in zip(shares, names) if c)
     return (
-        f"📍 Где ты тренируешься в каждый из этих дней ({', '.join(ds)})? Места: {', '.join(names)}.\n"
+        f"📍 Где ты хочешь тренироваться в каждый из этих дней ({', '.join(ds)})? Места: {', '.join(names)}.\n"
         f"• По дням: «{per_day}»\n"
         f"• По количеству: «{per_count}» — разнесу по неделе сам\n"
         f"• С пожеланиями: «{names[0]} в будни, {names[-1]} в выходные» или «{names[-1]} по сб»\n"
         "Не хочешь выбирать — жми «Распредели сам ✅»: поделю дни поровну."
+    )
+
+
+GOAL_QUESTION = "Выбери свою главную цель:"
+
+STATS_PROMPT = (
+    "Отлично! Теперь укажи твои физические параметры в одном сообщении:\n\n"
+    "👉 Пол, Возраст, Рост (см) и текущий Вес (кг).\n"
+    "Пример: «Мужской, 27 лет, 182 см, 84 кг»"
+)
+
+EXPERIENCE_QUESTION = (
+    "🏋️ Какой у тебя опыт силовых тренировок? От этого зависит, какую программу и нагрузку я составлю."
+)
+
+BASE_LIFTS_PROMPT = (
+    "💪 Раз у тебя уже есть опыт — укажи ТЕКУЩИЕ рабочие веса (в кг) одним сообщением, "
+    "чтобы я считал программу под твою реальную силу, а не писал «подбери вес сам»:\n"
+    "жим лёжа, присед, становая тяга, жим стоя (если делаешь) и сколько раз ты подтягиваешься.\n\n"
+    "Пример: «Жим 80, присед 100, становая 120, подтягивания 10».\n"
+    "Если какого-то движения нет в опыте — просто не указывай его. Если совсем не знаешь веса — напиши «Не знаю»."
+)
+
+OTHER_SPORTS_PROMPT = (
+    "🏃‍♂️ Есть ли другие нагрузки (спорт, тяжёлая работа) или добавки/фарма, которые влияют на восстановление?\n"
+    "Например: бег 2 раза в неделю, работа на ногах, креатин. Если ничего нет — напиши «Нет»."
+)
+
+SPLIT_QUESTION = "🧩 У тебя богатый опыт — выбери желаемый формат сплита:"
+
+CUSTOM_PROGRAM_PROMPT = (
+    "Отлично! Пришли свою программу одним сообщением.\n\n"
+    "Формат может быть любым понятным, например:\n"
+    "День 1:\n"
+    "- Жим штанги лежа: 3х8 (80 кг)\n"
+    "- Тяга верхнего блока: 3х10 (60 кг)\n"
+    "- Разводка гантелей: 3х12 (10 кг)\n\n"
+    "День 2:\n"
+    "- Присед: 3х8 (90 кг)..."
+)
+
+
+def weights_range_prompt(draft: dict, ack: str = "") -> str:
+    """Вопрос про диапазон гантелей и блинов (ack — подтверждение предыдущего шага, если нужно)."""
+    equip = set(draft.get("equipment") or [])
+    parts = []
+    if "dumbbells" in equip:
+        parts.append("гантели — диапазон и шаг (например: «Гантели 4-32 кг, шаг 2»)")
+    if "barbell" in equip:
+        parts.append("блины для штанги — минимальный вес одного блина (например: «Блины от 1.25 кг»)")
+    several = ""
+    if len(draft_places(draft)) > 1:
+        several = (
+            "\nУ тебя несколько мест, а диапазон один на все: если в разных местах наборы разные, "
+            "напиши тот, что есть везде (обычно — самый скромный, например домашний)."
+        )
+    head = f"{ack}\n\n" if ack else ""
+    return (
+        f"{head}"
+        f"⚖️ Последний технический момент: укажи {' и '.join(parts)}.\n"
+        "Это поможет не предлагать веса, которых у тебя физически нет, и которые нельзя собрать "
+        "с таким шагом. Если всё стандартное или не знаешь — жми «Стандартный набор ✅»."
+        f"{several}"
     )
 
 
@@ -299,7 +362,7 @@ REPROMPTS = {
     "STEP_INJURIES": "Нажми на кнопку сустава, «Все суставы здоровы ✅» или «Готово (продолжить) ➡️».",
     "STEP_OTHER_SPORTS": "Напиши текстом, какие ещё нагрузки у тебя есть, или «Нет».",
     "STEP_SUPPLEMENTS": "Напиши текстом, что принимаешь, или «Нет».",
-    "STEP_LOCATION": "Не понял, где ты тренируешься. Выбери кнопкой ниже 👇 или напиши, например: «зал + улица».",
+    "STEP_LOCATION": "Не понял, где ты хочешь тренироваться. Выбери кнопкой ниже 👇 или напиши, например: «зал + улица».",
     "STEP_EQUIPMENT": (
         "Не нашёл в сообщении номеров из списка. Пришли номера через пробел или запятую "
         "(можно диапазоном: 1-5), «Все», «Все, кроме 7, 9» или «Нет», если инвентаря нет."
@@ -357,7 +420,7 @@ def _after_schedule(user_id: int, draft: dict, ack: str) -> Response:
     """Общее продолжение после того, как расписание (и, если нужно, диапазон весов) собраны."""
     if draft.get("training_exp") == "advanced":
         _save(user_id, "STEP_SPLIT", draft)
-        msg = f"{ack}\n\n🧩 У тебя богатый опыт — выбери желаемый формат сплита:"
+        msg = f"{ack}\n\n{SPLIT_QUESTION}"
         return msg, get_step_keyboard("STEP_SPLIT", draft)
 
     _save(user_id, "STEP_PROGRAM_CHOICE", draft)
@@ -404,24 +467,7 @@ def _after_equipment_and_schedule(user_id: int, draft: dict, ack: str) -> Respon
     equip = set(draft.get("equipment") or [])
     if equip & {"barbell", "dumbbells"}:
         _save(user_id, "STEP_WEIGHTS_RANGE", draft)
-        parts = []
-        if "dumbbells" in equip:
-            parts.append("гантели — диапазон и шаг (например: «Гантели 4-32 кг, шаг 2»)")
-        if "barbell" in equip:
-            parts.append("блины для штанги — минимальный вес одного блина (например: «Блины от 1.25 кг»)")
-        several = ""
-        if len(draft_places(draft)) > 1:
-            several = (
-                "\nУ тебя несколько мест, а диапазон один на все: если в разных местах наборы разные, "
-                "напиши тот, что есть везде (обычно — самый скромный, например домашний)."
-            )
-        msg = (
-            f"{ack}\n\n"
-            f"⚖️ Последний технический момент: укажи {' и '.join(parts)}.\n"
-            "Это поможет не предлагать веса, которых у тебя физически нет, и которые нельзя собрать "
-            "с таким шагом. Если всё стандартное или не знаешь — жми «Стандартный набор ✅»."
-            f"{several}"
-        )
+        msg = weights_range_prompt(draft, ack)
         return msg, get_step_keyboard("STEP_WEIGHTS_RANGE", draft)
     return _after_schedule(user_id, draft, ack)
 
@@ -1017,9 +1063,9 @@ def parse_equipment(text: str) -> Optional[set]:
 # Основной диспетчер
 # ======================================================================
 
-def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response:
+def _handle_step(user_id: int, text: str, user_data: dict) -> Response:
     """
-    Основной диспетчер FSM.
+    Основной диспетчер FSM (один шаг вперёд). Снаружи его вызывает handle_onboarding_step, которая добавляет «Назад».
     Принимает user_id, текст сообщения и текущую запись пользователя из БД.
     Возвращает: (текст_ответа, Keyboard | None)
     """
@@ -1056,12 +1102,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
 
         draft["goal"] = goal
         _save(user_id, "STEP_STATS", draft)
-        msg = (
-            "Отлично! Теперь укажи твои физические параметры в одном сообщении:\n\n"
-            "👉 Пол, Возраст, Рост (см) и текущий Вес (кг).\n"
-            "Пример: «Мужской, 27 лет, 182 см, 84 кг»"
-        )
-        return msg, None
+        return STATS_PROMPT, None
 
     # ---------------- 3. ЗАМЕРЫ (РОСТ, ВЕС, ВОЗРАСТ) ----------------
     if state == "STEP_STATS":
@@ -1074,7 +1115,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
         _save(user_id, "STEP_EXPERIENCE", draft)
         msg = (
             f"Зафиксировал: {stats['age']} лет, рост {stats['height']:g} см, вес {stats['weight']:g} кг.\n\n"
-            "🏋️ Какой у тебя опыт силовых тренировок? От этого зависит, какую программу и нагрузку я составлю."
+            f"{EXPERIENCE_QUESTION}"
         )
         return msg, get_step_keyboard("STEP_EXPERIENCE", draft)
 
@@ -1093,15 +1134,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
             return msg, get_step_keyboard("STEP_INJURIES", draft)
 
         _save(user_id, "STEP_BASE_LIFTS", draft)
-        msg = (
-            "Принял!\n\n"
-            "💪 Раз у тебя уже есть опыт — укажи ТЕКУЩИЕ рабочие веса (в кг) одним сообщением, "
-            "чтобы я считал программу под твою реальную силу, а не писал «подбери вес сам»:\n"
-            "жим лёжа, присед, становая тяга, жим стоя (если делаешь) и сколько раз ты подтягиваешься.\n\n"
-            "Пример: «Жим 80, присед 100, становая 120, подтягивания 10».\n"
-            "Если какого-то движения нет в опыте — просто не указывай его. Если совсем не знаешь веса — напиши «Не знаю»."
-        )
-        return msg, None
+        return f"Принял!\n\n{BASE_LIFTS_PROMPT}", None
 
     # ---------------- 3.2. БАЗОВЫЕ ПОКАЗАТЕЛИ (для не новичков) ----------------
     if state == "STEP_BASE_LIFTS":
@@ -1128,12 +1161,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
             draft["injuries"] = []
             draft["allow_axial"] = True
             _save(user_id, "STEP_OTHER_SPORTS", draft)
-            msg = (
-                "Отлично, никаких ограничений по технике!\n\n"
-                "🏃‍♂️ Есть ли другие нагрузки (спорт, тяжёлая работа) или добавки/фарма, которые влияют на восстановление?\n"
-                "Например: бег 2 раза в неделю, работа на ногах, креатин. Если ничего нет — напиши «Нет»."
-            )
-            return msg, None
+            return f"Отлично, никаких ограничений по технике!\n\n{OTHER_SPORTS_PROMPT}", None
 
         if "готово" in low or "продолжить" in low:
             draft["injuries"] = injuries
@@ -1144,12 +1172,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
                 head = "Травмы учтены при фильтрации упражнений!"
             else:
                 head = "Хорошо, ограничений нет."
-            msg = (
-                f"{head}\n\n"
-                "🏃‍♂️ Есть ли другие нагрузки (спорт, тяжёлая работа) или добавки/фарма, которые влияют на восстановление?\n"
-                "Например: бег 2 раза в неделю, работа на ногах, креатин. Если ничего нет — напиши «Нет»."
-            )
-            return msg, None
+            return f"{head}\n\n{OTHER_SPORTS_PROMPT}", None
 
         # Выбор конкретных суставов
         recognized = False
@@ -1215,7 +1238,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
         head = ""
         if len(places) > 1:
             names = ", ".join(locations.LOCATION_LABELS[loc].lower() for loc in places)
-            head = (f"Понял, тренируешься в нескольких местах: {names}. "
+            head = (f"Понял, будешь тренироваться в нескольких местах: {names}. "
                     "Инвентарь у них разный, поэтому спрошу про каждое место отдельно.\n\n")
         return head + equipment_prompt(places, 0), None
 
@@ -1377,17 +1400,7 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
 
         if wants_custom:
             _save(user_id, "WAIT_CUSTOM_PROGRAM", draft)
-            msg = (
-                "Отлично! Пришли свою программу одним сообщением.\n\n"
-                "Формат может быть любым понятным, например:\n"
-                "День 1:\n"
-                "- Жим штанги лежа: 3х8 (80 кг)\n"
-                "- Тяга верхнего блока: 3х10 (60 кг)\n"
-                "- Разводка гантелей: 3х12 (10 кг)\n\n"
-                "День 2:\n"
-                "- Присед: 3х8 (90 кг)..."
-            )
-            return msg, None
+            return CUSTOM_PROGRAM_PROMPT, None
 
         return _reprompt(state, draft)
 
@@ -1413,3 +1426,137 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
         return ACTION_PARSE_CUSTOM_PROGRAM, None
 
     return _reprompt(state, draft)
+
+# ======================================================================
+# «Назад»: возврат к предыдущему шагу анкеты
+# ======================================================================
+
+HISTORY_KEY = "_history"     # в черновике: стопка пройденных шагов [{"state", "draft"}] — черновик на входе в шаг
+HISTORY_LIMIT = 20
+BACK_LABEL = "⬅️ Назад"
+BACK_NOTE = "↩️ Вернулся на шаг назад — ответь заново."
+
+# шаги, на которых есть кнопка «Назад» (на первом шаге возвращаться некуда)
+BACK_STATES = (
+    "STEP_STATS", "STEP_EXPERIENCE", "STEP_BASE_LIFTS", "STEP_INJURIES", "STEP_OTHER_SPORTS", "STEP_LOCATION",
+    "STEP_EQUIPMENT", "STEP_SCHEDULE", "STEP_DAY_LOCATIONS", "STEP_WEIGHTS_RANGE", "STEP_SPLIT",
+    "STEP_PROGRAM_CHOICE", "STEP_MUSCLE_PREFS", "WAIT_CUSTOM_PROGRAM",
+)
+_QUESTION_STATES = ("STEP_GOAL",) + BACK_STATES   # шаги, ответ на которые запоминаем в истории
+
+# Предыдущий шаг для анкет, начатых до появления «Назад» (истории ещё нет): только однозначные переходы
+_LINEAR_PREV = {
+    "STEP_STATS": "STEP_GOAL", "STEP_EXPERIENCE": "STEP_STATS", "STEP_OTHER_SPORTS": "STEP_INJURIES",
+    "STEP_LOCATION": "STEP_OTHER_SPORTS", "STEP_EQUIPMENT": "STEP_LOCATION", "STEP_SCHEDULE": "STEP_EQUIPMENT",
+    "STEP_MUSCLE_PREFS": "STEP_PROGRAM_CHOICE", "WAIT_CUSTOM_PROGRAM": "STEP_PROGRAM_CHOICE",
+}
+
+_BACK_RE = re.compile(
+    r"^(?:назад|вернуться(?: назад)?|вернись|шаг назад|на шаг назад|предыдущий (?:шаг|вопрос)|/back|back)$"
+)
+
+
+def is_back_request(text: str) -> bool:
+    """«Назад», «⬅️ Назад», «/назад», «вернуться», «на шаг назад»."""
+    low = _norm(re.sub(r"[^\w\s/]", " ", text or ""))   # эмодзи и знаки препинания не мешают: «⬅️ Назад» -> «назад»
+    return bool(_BACK_RE.match(low))
+
+
+def _with_back(kb: Optional[Keyboard], state: str) -> Optional[Keyboard]:
+    """Добавляет кнопку «Назад» отдельной строкой (шагам без кнопок — клавиатуру из одной «Назад»)."""
+    if state not in BACK_STATES:
+        return kb
+    rows = [list(row) for row in kb.rows] if kb else []
+    if any(label == BACK_LABEL for row in rows for label, _ in row):
+        return kb
+    rows.append([(BACK_LABEL, Color.SECONDARY)])
+    return Keyboard.build(rows, kb.one_time if kb else True)
+
+
+def _step_prompt(state: str, draft: dict) -> str:
+    """Вопрос шага — те же слова, что при обычном прохождении анкеты."""
+    places = draft_places(draft)
+    if state == "STEP_GOAL":
+        return GOAL_QUESTION
+    if state == "STEP_STATS":
+        return STATS_PROMPT
+    if state == "STEP_EXPERIENCE":
+        return EXPERIENCE_QUESTION
+    if state == "STEP_BASE_LIFTS":
+        return BASE_LIFTS_PROMPT
+    if state == "STEP_INJURIES":
+        return INJURIES_PROMPT
+    if state == "STEP_OTHER_SPORTS":
+        return OTHER_SPORTS_PROMPT
+    if state == "STEP_LOCATION":
+        return LOCATION_PROMPT
+    if state == "STEP_EQUIPMENT":
+        return equipment_prompt(places, min(int(draft.get("equipment_index") or 0), len(places) - 1))
+    if state == "STEP_SCHEDULE":
+        return schedule_prompt(places)
+    if state == "STEP_DAY_LOCATIONS":
+        return day_locations_prompt([int(d) for d in draft.get("training_days") or []], places)
+    if state == "STEP_WEIGHTS_RANGE":
+        return weights_range_prompt(draft)
+    if state == "STEP_SPLIT":
+        return SPLIT_QUESTION
+    if state == "STEP_PROGRAM_CHOICE":
+        return PROGRAM_CHOICE_PROMPT
+    if state == "STEP_MUSCLE_PREFS":
+        return MUSCLE_PREFS_PROMPT
+    return CUSTOM_PROGRAM_PROMPT   # WAIT_CUSTOM_PROGRAM
+
+
+def _go_back(user_id: int, state: str, draft: dict) -> Response:
+    """Возвращает на предыдущий шаг: ответ на него и всё, что было дальше, забывается, вопрос задаётся заново."""
+    # Несколько мест: внутри вопросов об инвентаре «Назад» — к предыдущему месту
+    if state == "STEP_EQUIPMENT" and int(draft.get("equipment_index") or 0) > 0:
+        draft["equipment_index"] = int(draft["equipment_index"]) - 1
+        _save(user_id, state, draft)
+        return f"{BACK_NOTE}\n\n{_step_prompt(state, draft)}", _with_back(None, state)
+
+    history = list(draft.get(HISTORY_KEY) or [])
+    if history:
+        entry = history.pop()
+        prev, restored = entry["state"], dict(entry["draft"])
+    elif state in _LINEAR_PREV:
+        prev, restored = _LINEAR_PREV[state], {k: v for k, v in draft.items() if k != HISTORY_KEY}
+    else:
+        return (
+            "Отсюда вернуться на шаг назад не получится. Ответь на вопрос или начни анкету заново: /reset.",
+            _with_back(get_step_keyboard(state, draft), state),
+        )
+
+    if prev == "STEP_INJURIES":
+        restored["injuries"] = []   # выбор суставов — заново, а не дописывать к прежнему
+    restored[HISTORY_KEY] = history
+    db.set_fsm(user_id, prev, restored)
+    return f"{BACK_NOTE}\n\n{_step_prompt(prev, restored)}", _with_back(get_step_keyboard(prev, restored), prev)
+
+
+def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response:
+    """
+    Диспетчер анкеты: один шаг вперёд (_handle_step) или «Назад».
+    Помнит пройденные шаги в черновике и добавляет кнопку «Назад» к вопросам.
+    Возвращает: (текст_ответа, Keyboard | None)
+    """
+    state = user_data["fsm_state"]
+    draft = dict(user_data.get("fsm_draft") or {})
+
+    if is_back_request(text):
+        if state == "STEP_GOAL":
+            return "Это первый вопрос — возвращаться некуда. Выбери цель 👇", get_step_keyboard(state, draft)
+        if state in BACK_STATES:
+            return _go_back(user_id, state, draft)
+
+    response = _handle_step(user_id, text, user_data)
+
+    after = db.get_or_create_user(user_id)
+    new_state = after["fsm_state"]
+    if state in _QUESTION_STATES and new_state != state and new_state in BACK_STATES:
+        history = list((after.get("fsm_draft") or {}).get(HISTORY_KEY) or [])
+        history.append({"state": state, "draft": {k: v for k, v in draft.items() if k != HISTORY_KEY}})
+        db.update_fsm_state(user_id, new_state, {HISTORY_KEY: history[-HISTORY_LIMIT:]})
+
+    message, keyboard = response
+    return message, _with_back(keyboard, new_state)
