@@ -1623,3 +1623,47 @@ def handle_onboarding_step(user_id: int, text: str, user_data: dict) -> Response
 
     message, keyboard = response
     return message, _with_back(keyboard, new_state)
+
+
+# ======================================================================
+# Конец анкеты: что я записал
+# ======================================================================
+
+def completion_summary(profile: Optional[dict]) -> str:
+    """Короткая сводка ответов анкеты перед составлением программы: человек видит, что понял бот, и конец анкеты очевиден."""
+    from core import prompt   # здесь: prompt тянет много лишнего, а сводка нужна один раз в конце
+
+    profile = profile or {}
+    lines = ["📋 Анкета заполнена. Вот что я записал:"]
+    if profile.get("goal"):
+        lines.append(f"• Цель: {prompt.GOAL_LABELS.get(profile['goal'], profile['goal'])}")
+    body = [prompt.SEX_LABELS.get(profile.get("sex"), "")]
+    if profile.get("age"):
+        body.append(f"{profile['age']} лет")
+    if profile.get("height"):
+        body.append(f"{profile['height']:g} см")
+    if profile.get("weight"):
+        body.append(f"{profile['weight']:g} кг")
+    body = [b for b in body if b]
+    if body:
+        lines.append(f"• Параметры: {', '.join(body)}")
+    if profile.get("training_exp"):
+        lines.append(f"• Опыт: {prompt.EXPERIENCE_LABELS.get(profile['training_exp'], profile['training_exp'])}")
+    injuries = [JOINT_LABELS.get(j, j) for j in profile.get("injuries") or []]
+    lines.append(f"• Проблемные суставы: {', '.join(injuries) if injuries else 'нет'}")
+    days = sorted(profile.get("training_days") or [])
+    if days:
+        schedule = {"days": days, "minutes_by_day": {d: (profile.get("session_minutes_by_day") or {}).get(d)
+                                                      or profile.get("session_minutes") or DEFAULT_SESSION_MINUTES for d in days},
+                    "ranges_by_day": profile.get("session_ranges_by_day") or {}}
+        lines.append(f"• Тренировки: {format_schedule_short(schedule)}")
+    elif profile.get("days_per_week"):
+        lines.append(f"• Тренировки: {profile['days_per_week']} дн. в неделю")
+    places = []
+    for loc in locations.day_locations(profile) if days else [profile.get("location_type")]:
+        name = locations.label(loc, emoji=False)
+        if name and name not in places:
+            places.append(name)
+    if places:
+        lines.append(f"• Где: {', '.join(places)}")
+    return "\n".join(lines)
