@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
 
-from core import balance, exercise_videos, exercises_db
+from core import balance, exercise_match, exercise_videos, exercises_db
 
 # id упражнения -> подсказки по технике (3–4 коротких пункта)
 CUES: Dict[str, List[str]] = {
@@ -440,7 +440,11 @@ def find_exercises(query: str, prog: Optional[Dict[str, Any]] = None) -> List[Di
     in_program = _matches(query, program_exercises(prog))
     if in_program:
         return in_program
-    return _matches(query, exercises_db.EXERCISE_LIBRARY)
+    found = _matches(query, exercises_db.EXERCISE_LIBRARY)
+    if not found:   # не нашли по словам — пробуем понять название «по-человечески» («присед со штангой», «румынка», «жима лёжа»)
+        lib = exercise_match.match_name(query)
+        found = [lib] if lib else []
+    return found
 
 
 def format_technique(lib: Dict[str, Any]) -> str:
