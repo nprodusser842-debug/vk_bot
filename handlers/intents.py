@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional
 
-from core import exercises_db, llm, technique
+from core import exercise_match, exercises_db, llm, technique
 
 log = logging.getLogger("trainer-bot.intents")
 
@@ -230,7 +230,8 @@ def technique_answer(query: str, prog: Optional[dict]) -> Optional[str]:
     """Описание техники по свободному названию; None — упражнение не нашли (роутер ответит стандартным текстом)."""
     found = resolve_exercises(query, prog)
     if not found:
-        return None
+        lib = exercise_match.match_name(query)   # запасной разбор названия «по-человечески»
+        return technique.format_technique(lib) if lib else None
     listing = technique.program_exercises(prog)
     pool = [lib for lib in found if lib in listing] or found
     if len(pool) == 1:

@@ -13,7 +13,7 @@
 import re
 from typing import Any, Dict, Iterable, List, Optional, Set
 
-from core import exercises_db
+from core import exercise_match, exercises_db
 
 # Группы мышц для подсчёта (порядок = порядок вывода)
 BUCKET_LABELS = {
@@ -60,12 +60,15 @@ def _norm(text: str) -> str:
 
 
 def library_exercise(ex: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Упражнение из библиотеки по id или (запасной вариант) по точному названию."""
+    """Упражнение из библиотеки по id или (запасной вариант) по названию: точному либо написанному человеком."""
     lib = exercises_db.EXERCISES_BY_ID.get(ex.get("exercise_id") or "")
     if lib:
         return lib
     ex_id = _NAME_TO_ID.get(_norm(ex.get("exercise_name", "")))
-    return exercises_db.EXERCISES_BY_ID.get(ex_id) if ex_id else None
+    if ex_id:
+        return exercises_db.EXERCISES_BY_ID.get(ex_id)
+    # название написал человек («Жим лёжа», «Присед со штангой»): узнаём «по-человечески», а не по точному совпадению
+    return exercise_match.match_name(ex.get("exercise_name", ""))
 
 
 def bucket_of(lib: Dict[str, Any]) -> Optional[str]:
