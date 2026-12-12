@@ -27,8 +27,9 @@ GREETING_TEXT = (
     "«выключи напоминания». Все возможности — /помощь."
 )
 CLARIFY_REPLACE_TEXT = (
-    "Что именно поменять? Напиши, какое упражнение и на что, например:\n"
+    "Что именно поменять или исправить? Напиши, что и как, например:\n"
     "• «Замени жим лёжа на жим гантелей»\n"
+    "• «В день 1 жим лёжа 80 кг, а не 70»\n"
     "• «Убери становую тягу, болит спина»\n"
     "• «Добавь упражнения на плечи»\n"
     "Я учту, если это безопасно и не нарушит баланс программы."
@@ -82,7 +83,7 @@ _GENERATE_RE = re.compile(
     r"\b(?:составь|создай|сделай|сгенерируй|придумай|собери)\w*\s+(?:мне\s+)?(?:нов\w+\s+)?программ\w*|хочу\s+нов\w+\s+программ"
 )
 _REFRESH_RE = re.compile(
-    r"\b(?:обнов|освеж|поменя|смен|измен)\w*\s+(?:мою\s+|всю\s+)?программ\w*|"
+    r"\b(?:обнов|освеж|поменя|смен|измен|замен)\w*\s+(?:мою\s+|всю\s+)?программ\w*|"
     r"надоел\w*\s+(?:программ|упражнен|тренировк)|хочу\s+(?:разнообраз|что то нов|новых упражнен)|скучн\w*\s+(?:программ|тренировк)"
 )
 _NEXT_RE = re.compile(
@@ -103,13 +104,25 @@ _TECH_FILLER_RE = re.compile(
     r"\b(?:покажи\w*|расскажи\w*|объясни\w*|подскажи\w*|напомни\w*|пришли\w*|скинь\w*|дай|мне|про|по|для|на|как|правильно|нужно|надо|"
     r"делать|делается|делают|выполнять|выполняется|сделать|техник\w*|упражнени\w*|видео|гиф\w*|выполнени\w*|исполнени\w*|а|и|в|с)\b"
 )
+# Просьба изменить программу — глаголы в повелительном наклонении и неопределённой форме. «Заменил», «поменял», «сделал» сюда не входят:
+# это отчёт о том, что уже сделано.
 _REPLACE_VERB_RE = re.compile(
-    r"\b(?:замени\w*|заменить|поменяй\w*|поменять|смени\w*|сменить|убери\w*|убрать|удали\w*|удалить|исключи\w*|исключить|"
-    r"добавь\w*|добавить|вставь\w*|подмени\w*)\b"
+    r"\b(?:замени(?:те)?|заменить|поменяй(?:те)?|поменять|смени(?:те)?|сменить|убери(?:те)?|убрать|удали(?:те)?|удалить|"
+    r"исключи(?:те)?|исключить|добавь(?:те)?|добавить|вставь(?:те)?|подмени(?:те)?|исправь(?:те)?|исправить|"
+    r"поправь(?:те)?|поправить|подправь(?:те)?|подправить|измени(?:те)?|изменить|поставь(?:те)?|поставить|"
+    r"перенеси(?:те)?|перенести|переставь(?:те)?|переставить|скорректируй(?:те)?|откорректируй(?:те)?|подкорректируй(?:те)?|"
+    r"уменьши(?:те)?|уменьшить|увеличь(?:те)?|увеличить)\b"
 )
-# о чём угодно, но не об упражнении: этим словам место в других ветках (смена условий, расписание, пояс, программа целиком)
-_REPLACE_EXCLUDE_RE = re.compile(r"цел[ьи]|сплит|\bвес\b|пояс|расписан|\bдни\b|\bдней\b|программ|напомин")
+# о чём угодно, но не об упражнении: этим словам место в других ветках (смена условий, расписание, пояс)
+_REPLACE_EXCLUDE_RE = re.compile(r"цел[ьи]|сплит|(?:мой|свой|моем|своем)\s+вес\b|вес\s+тела|пояс|расписан|\bдни\b|\bдней\b|напомин")
+# «в программе ошибка», «в день 2 должен быть присед», «не так»: просьба исправить и без глагола — если речь о программе или дне
+_EDIT_PHRASE_RE = re.compile(
+    r"\bне\s+так\b|\bнеправильн\w*|\bневерн\w*|\bошибк\w*|\bошиб(?:ся|лась)\b|\b(?:должен|должна|должно|должны)\s+быть\b|\bа\s+не\b"
+)
+_PROGRAM_REF_RE = re.compile(r"программ\w*|\bдень\s*\d|\bдн[яе]\s*\d|\d\s*-?\s*(?:й|го)?\s*день|(?:перв|втор|трет|четвёрт|четверт|пят)\w*\s+(?:день|дне|тренировк\w*)")
 _GENERIC_WORDS = {
+    "программу", "программа", "программе", "программы", "мою", "мой", "моей", "свою", "свой", "внесенную", "внесенная", "тут", "там",
+    "здесь", "сейчас", "тренировочную",
     "упражнение", "упражнения", "упражнений", "упражнению", "упражнением", "тренировку", "тренировка", "тренировки",
     "тренировке", "день", "дня", "мне", "одно", "другое", "другую", "другой", "любое", "любую", "это", "его", "эту", "один",
     "на", "в", "и", "с", "по", "за", "пока", "что", "то", "нибудь", "какое", "какую", "какой", "сегодняшнюю", "сегодня",
@@ -132,6 +145,29 @@ def is_smalltalk(text: str) -> bool:
     return not low or bool(_SMALLTALK_RE.match(low))
 
 
+MAX_EDIT_WORDS = 60       # просьбу исправить программу пишут подробнее, чем команду
+
+
+def _is_edit_request(low: str) -> bool:
+    """Просьба изменить или исправить программу: глагол-команда либо «ошибка / должен быть» рядом со словом про программу или день."""
+    if _STOP_RE.search(low):   # «сделал», «пропустил», «исправление» — отчёт, а не просьба
+        return False
+    if _REPLACE_VERB_RE.search(low):
+        return True
+    return bool(_EDIT_PHRASE_RE.search(low) and _PROGRAM_REF_RE.search(low))
+
+
+def _edit_intent(text: str, low: str) -> Optional[Intent]:
+    """Что именно просят изменить: уточнить, если сказано только «замени упражнение»; иначе правка программы."""
+    if _REPLACE_EXCLUDE_RE.search(low):
+        return None
+    if _REPLACE_VERB_RE.search(low):
+        leftover = [w for w in low.split() if w not in _GENERIC_WORDS and not _REPLACE_VERB_RE.fullmatch(w)]
+        if not leftover:
+            return Intent(CLARIFY, CLARIFY_REPLACE_TEXT)
+    return Intent("/adjust", (text or "").strip())
+
+
 def _candidate(low: str) -> bool:
     words = low.split()
     if not words or len(words) > MAX_WORDS:
@@ -152,7 +188,12 @@ def detect(text: str) -> Optional[Intent]:
         return Intent(GREET)
     low = re.sub(r"\s+", " ", _POLITE_RE.sub(" ", low)).strip()
     low = re.sub(r"^(?:привет\w*|здравствуй\w*)\s+", "", low)
-    if not low or not _candidate(low):
+    if not low:
+        return None
+    if not _candidate(low):
+        # цифры («жим 80 3х8») обычно значат отчёт; но «исправь: в день 1 жим лёжа 80 кг, а не 70» — просьба исправить программу
+        if len(low.split()) <= MAX_EDIT_WORDS and _is_edit_request(low):
+            return _edit_intent(text, low)
         return None
 
     if _HELP_RE.match(low):
@@ -175,19 +216,20 @@ def detect(text: str) -> Optional[Intent]:
         return Intent("/schedule")
     if _GENERATE_RE.search(low):
         return Intent("/generate")
-    if _REFRESH_RE.search(low):
-        return Intent("/refresh")
+    m = _REFRESH_RE.search(low)
+    if m:   # «обнови программу» — пересобрать; «измени программу: в день 2 добавь пресс» — это конкретная правка
+        rest = [w for w in (low[:m.start()] + " " + low[m.end():]).split() if w not in _GENERIC_WORDS]
+        return Intent("/refresh") if len(rest) <= 2 else Intent("/adjust", (text or "").strip())
     if _NEXT_RE.search(low):
         return Intent("/next_workout")
     if _MYPROG_RE.search(low):
         return Intent("/my_program")
     if _TECH_RE.search(low):
         return Intent("/technique", _tech_query(low))
-    if _REPLACE_VERB_RE.search(low) and not _REPLACE_EXCLUDE_RE.search(low):
-        leftover = [w for w in low.split() if w not in _GENERIC_WORDS and not _REPLACE_VERB_RE.fullmatch(w)]
-        if not leftover:
-            return Intent(CLARIFY, CLARIFY_REPLACE_TEXT)
-        return Intent("/adjust", (text or "").strip())
+    if _is_edit_request(low):
+        edit = _edit_intent(text, low)
+        if edit is not None:
+            return edit
     if _ADJUST_RE.search(low) and "по плану" not in low:   # «всё по плану, но болит плечо» — это отчёт
         return Intent("/adjust", (text or "").strip())
     return None
