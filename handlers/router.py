@@ -232,11 +232,24 @@ def _sync_variants(user_id: int, now: datetime.datetime) -> None:
         log.exception("Не удалось сменить вариант упражнений для %s", user_id)
 
 
-def _generate_program(user_id: int, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
+NEXT_STEPS_TEXT = (
+    "Что дальше:\n"
+    "1️⃣ Посмотри программу в файле (потом её всегда можно открыть командой /программа).\n"
+    "2️⃣ После тренировки пришли отчёт: «Жим 80 3х8, присед 90 3х6» или «Всё по плану».\n"
+    "3️⃣ Хочешь что-то поменять — напиши обычными словами («замени жим лёжа на жим гантелей») "
+    "или «Правка: больше внимания плечам».\n"
+    "Кнопки команд — в меню, полный список — /help."
+)
+
+
+def _generate_program(
+    user_id: int, now: datetime.datetime, send: Send, send_file: SendFile = None, intro: str = "",
+) -> None:
+    """intro — сообщение о конце анкеты: уходит вместе с «Составляю программу…», чтобы не плодить отдельные сообщения."""
     if not _take_llm_slot(user_id, now.date().isoformat()):
         send(DAILY_LIMIT_TEXT)
         return
-    send("⏳ Составляю программу под твой профиль, это займёт до минуты…")
+    send((f"{intro}\n\n" if intro else "") + "⏳ Составляю программу под твой профиль, это займёт до минуты…")
     try:
         prog = generator.generate_program_for_user(user_id)
         db.save_program(user_id, prog["title"], "ai_generated", prog["days"], overview=prog.get("overview"))
@@ -247,11 +260,10 @@ def _generate_program(user_id: int, now: datetime.datetime, send: Send, send_fil
     saved = db.get_active_program(user_id)
     review = coach.program_review_text(saved)
     send(
-        "✅ Программа готова! Файл с ней отправляю следующим сообщением.\n\n"
+        "✅ Программа готова!" + (" Анкета завершена." if intro else "") + " Файл с ней отправляю следующим сообщением.\n\n"
         + (f"{review}\n\n" if review else "")
-        + "Рабочие веса мы подберём по твоим первым отчётам: после тренировки пришли, что и с каким весом ты сделал.\n\n"
-        "Хочешь что-то поменять в программе — напиши «Правка: ...», например «Правка: больше внимания плечам». "
-        "Подсказка по командам — /help.",
+        + "Рабочие веса мы подберём по твоим первым отчётам.\n\n"
+        + NEXT_STEPS_TEXT,
         menu.MENU_KEYBOARD,
     )
     _deliver_doc(
@@ -298,11 +310,13 @@ def _adjust_program(user_id: int, request: str, now: datetime.datetime, send: Se
     )
 
 
-def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
+def _import_custom_program(
+    user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None, intro: str = "",
+) -> None:
     if not _take_llm_slot(user_id, now.date().isoformat()):
         send(DAILY_LIMIT_TEXT)
         return
-    send("⏳ Разбираю твою программу…")
+    send((f"{intro}\n\n" if intro else "") + "⏳ Разбираю твою программу…")
     try:
         prog = generator.parse_custom_program(user_id, text)
         db.save_program(user_id, prog["title"], "custom", prog["days"])
@@ -312,8 +326,12 @@ def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send
         return
     saved = db.get_active_program(user_id)
     send(
-        "✅ Программа импортирована! Файл с ней отправляю следующим сообщением.\n\n"
-        "Проверь упражнения и веса. Если что-то распознано неверно — напиши /reset и пришли программу заново."
+        "✅ Программа импортирована!" + (" Анкета завершена." if intro else "") + " Файл с ней отправляю следующим сообщением.\n\n"
+        "Проверь упражнения и веса. Если что-то распознано неверно, напиши, что исправить — например: "
+        "«Правка: в день 1 жим лёжа 80 кг, а не 70» или «замени присед на жим ногами». "
+        "Начать всё заново — /reset.\n\n"
+        + NEXT_STEPS_TEXT,
+        menu.MENU_KEYBOARD,
     )
     _deliver_doc(
         coach.program_document(saved), send_file, send,
@@ -323,10 +341,12 @@ def _import_custom_program(user_id: int, text: str, now: datetime.datetime, send
 
 def _onboarding(user_id: int, text: str, user: dict, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     response, keyboard = onboarding.handle_onboarding_step(user_id, text, user)
-    if response == onboarding.ACTION_GENERATE_PROGRAM:
-        _generate_program(user_id, now, send, send_file)
-    elif response == onboarding.ACTION_PARSE_CUSTOM_PROGRAM:
-        _import_custom_program(user_id, text, now, send, send_file)
+    if response in (onboarding.ACTION_GENERATE_PROGRAM, onboarding.ACTION_PARSE_CUSTOM_PROGRAM):
+        intro = onboarding.completion_summary(db.get_user_profile(user_id))   # конец анкеты: что я записал
+        if response == onboarding.ACTION_GENERATE_PROGRAM:
+            _generate_program(user_id, now, send, send_file, intro=intro)
+        else:
+            _import_custom_program(user_id, text, now, send, send_file, intro=intro)
     else:
         send(response, keyboard)
 
