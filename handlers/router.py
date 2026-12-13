@@ -243,20 +243,25 @@ NEXT_STEPS_TEXT = (
 
 
 def _generate_program(
-    user_id: int, now: datetime.datetime, send: Send, send_file: SendFile = None, intro: str = "",
+    user_id: int, now: datetime.datetime, send: Send, send_file: SendFile = None, intro: str = "", fresh_start: bool = False,
 ) -> None:
-    """intro — сообщение о конце анкеты: уходит вместе с «Составляю программу…», чтобы не плодить отдельные сообщения."""
+    """
+    intro — сообщение о конце анкеты: уходит вместе с «Составляю программу…», чтобы не плодить отдельные сообщения.
+    fresh_start — программа составлена по новой анкете (/reset): прежние отчёты, пропуски и веса удаляются, история начинается с нуля.
+    """
     if not _take_llm_slot(user_id, now.date().isoformat()):
         send(DAILY_LIMIT_TEXT)
         return
     send((f"{intro}\n\n" if intro else "") + "⏳ Составляю программу под твой профиль, это займёт до минуты…")
     try:
         prog = generator.generate_program_for_user(user_id)
-        db.save_program(user_id, prog["title"], "ai_generated", prog["days"], overview=prog.get("overview"))
+        program_id = db.save_program(user_id, prog["title"], "ai_generated", prog["days"], overview=prog.get("overview"))
     except (llm.LLMError, ValueError) as exc:
         log.error("Генерация программы для %s не удалась: %s", user_id, exc)
         send(GENERATION_FAIL_TEXT)
         return
+    if fresh_start:   # только после успеха: если программу составить не удалось, прежняя история остаётся
+        db.clear_training_history(user_id, program_id)
     saved = db.get_active_program(user_id)
     review = coach.program_review_text(saved)
     send(
@@ -312,6 +317,7 @@ def _adjust_program(user_id: int, request: str, now: datetime.datetime, send: Se
 
 def _import_custom_program(
     user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None, intro: str = "",
+    fresh_start: bool = False,
 ) -> None:
     if not _take_llm_slot(user_id, now.date().isoformat()):
         send(DAILY_LIMIT_TEXT)
@@ -319,11 +325,13 @@ def _import_custom_program(
     send((f"{intro}\n\n" if intro else "") + "⏳ Разбираю твою программу…")
     try:
         prog = generator.parse_custom_program(user_id, text)
-        db.save_program(user_id, prog["title"], "custom", prog["days"])
+        program_id = db.save_program(user_id, prog["title"], "custom", prog["days"])
     except (llm.LLMError, ValueError) as exc:
         log.error("Импорт программы пользователя %s не удался: %s", user_id, exc)
         send(CUSTOM_FAIL_TEXT)
         return
+    if fresh_start:
+        db.clear_training_history(user_id, program_id)
     saved = db.get_active_program(user_id)
     send(
         "✅ Программа импортирована!" + (" Анкета завершена." if intro else "") + " Файл с ней отправляю следующим сообщением.\n\n"
@@ -344,9 +352,9 @@ def _onboarding(user_id: int, text: str, user: dict, now: datetime.datetime, sen
     if response in (onboarding.ACTION_GENERATE_PROGRAM, onboarding.ACTION_PARSE_CUSTOM_PROGRAM):
         intro = onboarding.completion_summary(db.get_user_profile(user_id))   # конец анкеты: что я записал
         if response == onboarding.ACTION_GENERATE_PROGRAM:
-            _generate_program(user_id, now, send, send_file, intro=intro)
+            _generate_program(user_id, now, send, send_file, intro=intro, fresh_start=True)
         else:
-            _import_custom_program(user_id, text, now, send, send_file, intro=intro)
+            _import_custom_program(user_id, text, now, send, send_file, intro=intro, fresh_start=True)
     else:
         send(response, keyboard)
 
@@ -484,7 +492,8 @@ def handle_message(user_id: int, text: str, now: datetime.datetime, send: Send, 
 
     if low == "/reset":
         db.reset_fsm(user_id)
-        send("Анкета сброшена, начинаем заново. Твоя текущая программа сохранится, пока ты не выберешь новую.")
+        send("Анкета сброшена, начинаем заново. Твоя текущая программа сохранится, пока я не составлю новую. "
+             "Когда новая программа будет готова, история отчётов и весов начнётся с нуля: можно будет сразу прислать отчёт за сегодня.")
         _onboarding(user_id, "", db.get_or_create_user(user_id), now, send, send_file)
         return
 
