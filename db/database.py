@@ -1442,6 +1442,21 @@ def rollback_program(user_id: int, parent_weights: Optional[Dict[int, float]] = 
         return parent["id"]
 
 
+def clear_training_history(user_id: int, keep_program_id: int) -> None:
+    """
+    Начинает историю тренировок с нуля после новой анкеты (/reset): удаляет отчёты, пропуски, историю весов, дату последнего отчёта
+    и прежние программы (они — часть старой истории), оставляя только новую keep_program_id. Профиль, инвентарь и список исключённых
+    упражнений не трогаем: это настройки атлета, а не история.
+    """
+    with get_connection(immediate=True) as conn:
+        conn.execute("DELETE FROM workout_logs WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM skipped_workouts WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM weight_history WHERE user_id = ?", (user_id,))
+        conn.execute("UPDATE users SET last_submission_date = NULL WHERE user_id = ?", (user_id,))
+        conn.execute("UPDATE programs SET parent_program_id = NULL, change_reason = NULL WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM programs WHERE user_id = ? AND id != ?", (user_id, keep_program_id))
+
+
 def first_program_date(user_id: int) -> Optional[str]:
     """Дата (YYYY-MM-DD, UTC) самой первой программы пользователя: раньше неё тренировок по программе быть не могло."""
     with get_connection() as conn:
