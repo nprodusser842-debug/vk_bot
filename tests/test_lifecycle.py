@@ -135,7 +135,7 @@ class OffScheduleReportTest(LifecycleCase):
 
     def test_correction_is_not_questioned(self):
         db.apply_report(UID, self.prog()["id"], "2026-10-12", "День 1", "жим 60", "ок", {}, {})
-        _, _, m = self.say("Исправление: жим был 62", TUE, ok("День 1"))
+        _, _, m = self.say("Исправление: жим лёжа был 62", TUE, ok("День 1"))
         m.assert_called_once()
         self.assertEqual(self.state(), "ACTIVE")
 
