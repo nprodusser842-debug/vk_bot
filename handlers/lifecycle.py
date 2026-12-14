@@ -12,14 +12,14 @@ import logging
 import re
 from typing import Any, Collection, Dict, List, Optional
 
-from core import coach, generator, llm, progress, refresh
+from core import coach, generator, llm, progress, refresh, report_names
 from core.ui import Color, Keyboard
 from db import database as db
 from handlers import changes, onboarding
 
 log = logging.getLogger("trainer-bot.lifecycle")
 
-PENDING_STATES = {"CONFIRM_CHANGE", "CLARIFY_CHANGE", "CONFIRM_REFRESH", "ASK_REPORT_DAY"}
+PENDING_STATES = {"CONFIRM_CHANGE", "CLARIFY_CHANGE", "CONFIRM_REFRESH", "ASK_REPORT_DAY", "CLARIFY_REPORT_EXERCISE"}
 PENDING_TTL = datetime.timedelta(hours=24)
 
 CHANGE_PREFIX_RE = re.compile(r"^\s*(?:условия|смена\s+условий|поменялось|изменилось)\s*[:\-—]\s*(.*)$", re.I | re.S)
@@ -403,11 +403,69 @@ def _day_keyboard(options: List[datetime.date]) -> Keyboard:
     return onboarding.build_keyboard(rows)
 
 
+def ask_report_exercise(
+    user_id: int, text: str, report_date: Optional[datetime.date], questions: List[Dict[str, Any]], now: datetime.datetime,
+    send, answers: Optional[List[str]] = None,
+) -> None:
+    """Слово из отчёта подходит к нескольким упражнениям дня: спрашиваем, какое имелось в виду (отчёт сохранён до ответа)."""
+    answers = answers or []
+    db.set_fsm(user_id, "CLARIFY_REPORT_EXERCISE", _stamp(
+        now, report=text, report_date=report_date.isoformat() if report_date else None, questions=questions, answers=answers,
+    ))
+    send(*_exercise_question(questions[len(answers)], len(answers) + 1, len(questions)))
+
+
+def _exercise_question(q: Dict[str, Any], number: int, total: int):
+    options = q["options"]
+    lines = "\n".join(f"{i}. {name}" for i, name in enumerate(options, start=1))
+    progress = f" ({number} из {total})" if total > 1 else ""
+    text = (
+        f"❓ Уточни{progress}: «{q['text']}» в отчёте — это какое упражнение?\n{lines}\n\n"
+        "Выбери кнопкой или напиши номер. Отчёт я сохранил и обработаю сразу после ответа; «Отмена» — не принимать отчёт."
+    )
+    rows = [[(f"{i}. {report_names.short_label(name, 34)}", Color.PRIMARY)] for i, name in enumerate(options, start=1)]
+    rows.append([("Отмена", Color.NEGATIVE)])
+    return text, onboarding.build_keyboard(rows)
+
+
+def _handle_report_exercise_state(user_id: int, text: str, user: Dict[str, Any], now: datetime.datetime, send, send_file) -> bool:
+    draft = user["fsm_draft"]
+    questions, answers = draft.get("questions") or [], list(draft.get("answers") or [])
+    if changes.is_no(text) or text.strip().lower() in ("отмена", "cancel"):
+        db.set_fsm(user_id, "ACTIVE", {})
+        send("Ок, отчёт не принят. Пришли его снова, когда будешь готов.")
+        return True
+    if len(answers) >= len(questions):   # состояние повреждено: не держим человека в вопросе без ответа
+        db.set_fsm(user_id, "ACTIVE", {})
+        return False
+    q = questions[len(answers)]
+    picked = report_names.pick_option(text, q["options"])
+    if picked is None:
+        question, keyboard = _exercise_question(q, len(answers) + 1, len(questions))
+        send("Не понял, какое именно.\n\n" + question, keyboard)
+        return True
+    answers.append(q["options"][picked])
+    report_date = datetime.date.fromisoformat(draft["report_date"]) if draft.get("report_date") else None
+    if len(answers) < len(questions):
+        ask_report_exercise(user_id, draft.get("report", ""), report_date, questions, now, send, answers)
+        return True
+    db.set_fsm(user_id, "ACTIVE", {})
+    process_report(user_id, report_names.apply_choices(draft.get("report", ""), questions, answers), now, send, send_file,
+                   report_date=report_date, check_names=False)
+    return True
+
+
 def process_report(
     user_id: int, text: str, now: datetime.datetime, send, send_file, report_date: Optional[datetime.date] = None,
+    check_names: bool = True,
 ) -> None:
     """Принимает отчёт (учёт лимита обращений к модели, ответ и Word-файл с планом)."""
     router = _router()
+    if check_names:
+        questions = coach.report_name_questions(user_id, text, now, report_date)
+        if questions:   # до обращения к модели: лимит не тратим, а упражнение не угадываем
+            ask_report_exercise(user_id, text, report_date, questions, now, send)
+            return
     if not router._take_llm_slot(user_id, now.date().isoformat()):
         send(router.DAILY_LIMIT_TEXT)
         return
@@ -466,6 +524,8 @@ def handle_pending(user_id: int, text: str, user: Dict[str, Any], now: datetime.
         return _handle_refresh_state(user_id, text, user, now, send, send_file)
     if state == "ASK_REPORT_DAY":
         return _handle_report_day_state(user_id, text, user, now, send, send_file)
+    if state == "CLARIFY_REPORT_EXERCISE":
+        return _handle_report_exercise_state(user_id, text, user, now, send, send_file)
     db.set_fsm(user_id, "ACTIVE", {})
     return False
 
