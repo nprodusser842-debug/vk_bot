@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from core import balance, docs, exercises_db, llm, locations, progress, technique, variants, weights
+from core import balance, docs, exercises_db, llm, locations, progress, report_names, technique, variants, weights
 from core.prompt import COACH_SYSTEM_PROMPT, build_coach_user_message, format_weights_constraint
 from db import database as db
 
@@ -366,7 +366,9 @@ def _match_updates(
     for item in raw_updates:
         if not isinstance(item, dict):
             continue
-        ex = by_name.get(_norm(str(item.get("exercise_name", ""))))
+        raw_name = str(item.get("exercise_name", ""))
+        # модель обязана писать название «как в программе», но может сократить («Жим лёжа»): тогда ищем упражнение дня по смыслу
+        ex = by_name.get(_norm(raw_name)) or report_names.resolve_in_day(raw_name, day["exercises"])
         new_w = _coerce_weight(item.get("new_weight"))
         if ex is None or new_w is None:
             continue
@@ -513,6 +515,35 @@ def report_day_options(user_id: int, now: datetime.datetime) -> Optional[List[da
             continue
         options.append(day)
     return options
+
+
+def report_name_questions(
+    user_id: int, text: str, now: datetime.datetime, report_date: Optional[datetime.date] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Неоднозначные названия в отчёте: слово подходит к нескольким упражнениям ожидаемого дня («жим» при жиме лёжа и жиме гантелей).
+    Пустой список — всё понятно. Вопросы задаёт lifecycle до обращения к модели.
+    """
+    prog = db.get_active_program(user_id)
+    text = (text or "").strip()
+    if not prog or not text:
+        return []
+    report_text = text
+    if is_correction(text):
+        previous_log = db.get_last_log(user_id, program_id=prog["id"])
+        if previous_log is None:
+            return []
+        report_text = text[len(CORRECTION_PREFIX):].strip() or text
+        last_two = db.get_recent_logs(user_id, limit=2, program_id=prog["id"])
+        expected = cycle_day_name(user_id, prog, _log_date(previous_log), last_two[1] if len(last_two) > 1 else None)
+    else:
+        if db.has_submitted_on(user_id, (report_date or now.date()).isoformat()):
+            return []   # отчёт за сегодня уже есть: ответ «уже принят» важнее уточнений
+        expected = cycle_day_name(user_id, prog, report_date or now.date())
+    day = next((d for d in prog["days"] if d["day_name"] == expected), None)
+    if day is None:
+        return []
+    return report_names.find_ambiguities(report_text, day["exercises"], offset=text.find(report_text))
 
 
 class DayClarificationNeeded(Exception):
