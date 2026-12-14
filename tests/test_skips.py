@@ -201,7 +201,7 @@ class SilentSkipTest(SkipCase):
 
     def test_answering_with_a_report_cancels_the_skip(self):
         self.morning()
-        self.say("Жим 60 3х8, присед 70 3х8", TUE)                    # вторник — спросит, за какой день
+        self.say("Жим лёжа 60 3х8, присед 70 3х8", TUE)                    # вторник — спросит, за какой день
         self.say("пн", TUE, ok("День 1"))
         self.assertEqual(db.get_last_log(UID)["workout_date"], "2026-10-12")
         self.assertEqual(self.evening(), ([], []))                    # к вечеру отчёт есть — пропуска нет
@@ -214,7 +214,7 @@ class SilentSkipTest(SkipCase):
 
     def test_late_report_after_auto_skip_replaces_the_skip(self):
         self.evening()
-        self.say("Жим 60 3х8, присед 70 3х8", TUE)
+        self.say("Жим лёжа 60 3х8, присед 70 3х8", TUE)
         self.say("пн", TUE, ok("День 1"))
         self.assertFalse(db.has_skipped_on(UID, "2026-10-12"))
         self.assertEqual(self.expected(), "День 2")
