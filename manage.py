@@ -5,6 +5,8 @@
   python manage.py backup [ПАПКА] [СКОЛЬКО_ХРАНИТЬ]
                                        — копия базы данных в ПАПКУ (по умолчанию backups, хранить 14 последних).
                                          Можно запускать, пока бот работает: копия получается целостной.
+  python manage.py check-llm           — проверка связи с DeepSeek: ключ, баланс, сеть. Показывает точную причину,
+                                         если бот отвечает «сервис временно недоступен».
 """
 
 import datetime
@@ -83,8 +85,34 @@ def backup(target_dir: str = "backups", keep: int = 14) -> str:
     return path
 
 
+def check_llm() -> int:
+    """Один тестовый запрос к модели: либо «всё работает», либо понятная причина сбоя."""
+    try:  # .env читаем до импорта core.llm: модель и адрес берутся из окружения при импорте
+        from dotenv import load_dotenv
+
+        load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+    except ImportError:
+        pass
+    from core import llm
+
+    key = os.getenv("DEEPSEEK_API_KEY")
+    print(f"Ключ DEEPSEEK_API_KEY: {'задан (' + str(len(key)) + ' симв.)' if key else 'НЕ ЗАДАН'}")
+    print(f"Модель: {llm.MODEL}\nАдрес: {llm.BASE_URL}")
+    try:
+        result = llm.chat_json(
+            [{"role": "user", "content": 'Верни JSON-объект {"ok": true}.'}], temperature=0, max_tokens=50
+        )
+    except llm.LLMError as exc:
+        print(f"\nОШИБКА ({exc.kind}): {exc}")
+        return 1
+    print(f"\nГотово, модель отвечает: {result}")
+    return 0
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 2 and sys.argv[1] == "list-users":
+    if len(sys.argv) == 2 and sys.argv[1] == "check-llm":
+        sys.exit(check_llm())
+    elif len(sys.argv) == 2 and sys.argv[1] == "list-users":
         list_users()
     elif len(sys.argv) == 3 and sys.argv[1] == "set-password":
         sys.exit(set_password(sys.argv[2]))
