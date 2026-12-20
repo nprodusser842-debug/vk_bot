@@ -287,7 +287,7 @@ def create_app(
         user_id = current_user(create=True)
         if user_id is None:
             return jsonify({"error": "login_required"}), 401
-        if chat.submit(user_id, text.strip()) == "limited":
+        if chat.submit(user_id, text.strip(), request.cookies.get(COOKIE_NAME)) == "limited":
             return jsonify({"error": "rate_limited"}), 429
         return jsonify({"ok": True}), 202
 
