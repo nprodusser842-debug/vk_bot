@@ -306,6 +306,22 @@
     el("authLogin").focus();
   }
 
+  // После входа страница перезагружается. Но если браузер не сохранил cookie сессии (сайт открыт по http, а cookie помечена
+  // «только https»; либо cookie запрещены), человек после обновления снова «не вошёл» и ничего не понимает. Поэтому
+  // сначала проверяем, что сессия на самом деле есть, а если нет — объясняем причину (onLost получает текст).
+  function sessionLostText() {
+    return location.protocol === "http:"
+      ? "Вход выполнен, но сайт открыт без защищённого соединения (http), и браузер не сохраняет вход. Открой сайт по адресу, который начинается с https://"
+      : "Вход выполнен, но браузер не сохранил сессию. Проверь, что cookie для этого сайта не заблокированы, и попробуй ещё раз.";
+  }
+
+  function reloadIfSessionKept(onLost) {
+    api("/api/me").then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.authenticated && (d.login || d.vk_linked)) location.reload();
+      else onLost(sessionLostText());
+    }).catch(function () { location.reload(); });
+  }
+
   function submitAuth(e) {
     e.preventDefault();
     var body = { login: el("authLogin").value.trim(), password: el("authPass").value };
@@ -318,7 +334,10 @@
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
     }).then(function (res) {
-      if (res.ok) { location.reload(); return; }
+      if (res.ok) {
+        reloadIfSessionKept(function (text) { el("authError").textContent = text; el("authError").hidden = false; });
+        return;
+      }
       var msg = ERRORS[res.data.error] || (res.status === 429 ? ERRORS.too_many_attempts : "Не получилось. Попробуй ещё раз.");
       el("authError").textContent = msg;
       el("authError").hidden = false;
@@ -485,7 +504,7 @@
         body: JSON.stringify({ poll_token: vkToken }) })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (d.status === "done") { vkStop(); location.reload(); return; }
+        if (d.status === "done") { vkStop(); reloadIfSessionKept(function (text) { vkShow("failed", text); }); return; }
         if (d.status === "conflict") { vkStop(); vkShow("conflict"); return; }
         if (d.status === "failed") { vkStop(); vkShow("failed", VK_ERRORS[d.reason] || VK_ERRORS.failed); return; }
         if (d.status === "expired") { vkStop(); vkShow("failed", VK_ERRORS.expired); return; }
@@ -501,7 +520,7 @@
         body: JSON.stringify({ poll_token: vkToken, keep: keep }) })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (d.status === "done") { location.reload(); return; }
+        if (d.status === "done") { reloadIfSessionKept(function (text) { vkShow("failed", text); }); return; }
         vkShow("failed", VK_ERRORS[d.reason] || VK_ERRORS.failed);
       })
       .catch(function () { vkShow("conflict", "Нет связи с сервером."); });
