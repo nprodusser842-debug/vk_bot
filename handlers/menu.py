@@ -57,6 +57,12 @@ LABELS = {
     "расписание": "/schedule",
     "помощь": "/help",
     "меню": "/menu",
+    "откат": "/rollback",
+    "исключения": "/exclusions",
+    "новая программа": "/generate",     # если программа уже есть, бот сначала просит подтверждение
+    "часовой пояс": "/timezone",
+    "напоминания вкл": "/reminders_on",
+    "напоминания выкл": "/reminders_off",
 }
 
 _SLASH_RE = re.compile(r"^/([^\W\d]\w*)(?:\s+(.*))?$", re.DOTALL)
@@ -95,6 +101,9 @@ MENU_KEYBOARD = Keyboard.build(
         [("🎯 Техника", Color.SECONDARY), ("✏️ Правка", Color.SECONDARY)],
         [("⚙️ Условия", Color.SECONDARY), ("🔄 Обновить программу", Color.SECONDARY)],
         [("🗓 Расписание", Color.SECONDARY), ("❓ Помощь", Color.SECONDARY)],
+        [("↩️ Откат", Color.SECONDARY), ("🚫 Исключения", Color.SECONDARY)],
+        [("🆕 Новая программа", Color.SECONDARY), ("🌍 Часовой пояс", Color.SECONDARY)],
+        [("🔔 Напоминания вкл", Color.SECONDARY), ("🔕 Напоминания выкл", Color.SECONDARY)],
     ],
     one_time=False,
     menu=True,
