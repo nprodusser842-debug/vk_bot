@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from core import coach, docs, generator, llm, reminders, technique, tzutil, variants
 from db import database as db
-from handlers import changes, intents, lifecycle, menu, onboarding
+from handlers import intents, lifecycle, menu, onboarding
 
 log = logging.getLogger("trainer-bot.router")
 

@@ -259,7 +259,6 @@ def build_generation_prompt(profile: dict, equipment: Iterable[str], library_tex
     is_beginner = training_exp == "beginner"
 
     days_per_week = profile.get("days_per_week") or 3
-    session_minutes = profile.get("session_minutes") or 60
     schedule_line = _format_schedule(profile)
     weights_constraint = format_weights_constraint(profile, equipment)
     split_pref = profile.get("split_preference")
