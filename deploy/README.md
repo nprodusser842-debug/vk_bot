@@ -27,6 +27,8 @@
 6. Библиотеки: `~/botenv/bin/python -m pip install --upgrade pip && ~/botenv/bin/python -m pip install -r ~/vk_bot/requirements.txt`
 7. Пробный запуск: `cd ~/vk_bot && ~/botenv/bin/python main.py`; напишите боту в VK, остановите `Ctrl+C`.
 8. В фоне: `bash ~/vk_bot/keep_alive.sh`, лог: `tail -n 20 ~/vk_bot/bot.log`.
+   Перезапуск после обновления файлов: `bash ~/vk_bot/restart.sh` (останавливает старого бота, дожидается завершения,
+   запускает нового и перезапускает веб).
 9. Автоперезапуск: в панели хостинга найдите планировщик cron и добавьте задание «каждые 5 минут»:  
    `/bin/bash /var/www/u1234567/data/vk_bot/keep_alive.sh` (путь сверьте с `echo $HOME`).
 10. Через сутки: `cat ~/vk_bot/keep_alive.log`. Одна-две записи — всё стабильно.

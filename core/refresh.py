@@ -8,7 +8,7 @@
 import datetime
 import logging
 import os
-from typing import Any, Callable, Collection, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, Optional
 
 from core import progress
 from db import database as db

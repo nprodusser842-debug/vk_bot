@@ -213,7 +213,7 @@ def create_app(
 
     @app.post("/api/auth/vk/start")
     def vk_start():
-        body = json_body()  # noqa: F841  (проверка Origin и типа запроса)
+        json_body()  # проверка Origin и типа запроса
         if not allow_vk_login:
             abort(404)
         if not _allow_vk_start(request.remote_addr or "?"):
