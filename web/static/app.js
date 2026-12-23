@@ -12,6 +12,7 @@
   var accountBtn = document.getElementById("accountBtn");
   var dlg = document.getElementById("authDialog");
   var dlg2 = document.getElementById("accountDialog");
+  var quickBox = document.getElementById("quick");
   var authForm = document.getElementById("authForm");
   var authMode = "login";      // "login" | "register"
   var me = null;
@@ -173,6 +174,7 @@
       log.appendChild(renderChoices(last.keyboard));
     }
     startBox.hidden = all.length > 0;
+    renderQuick();
     if (stick) log.scrollTop = log.scrollHeight;
   }
 
@@ -220,6 +222,7 @@
         });
         render();
         if (loaded && incoming.length) notifyIncoming(incoming);
+        if (incoming.length && me && !me.ready) refreshMe();   // бот мог закончить анкету: тогда появятся быстрые кнопки
       }
       loaded = true;
       failures = 0;
@@ -238,6 +241,33 @@
       if (failures > 0) delay = Math.min(30000, 3000 * Math.pow(2, failures - 1));   // 3, 6, 12, 24, 30 секунд
       timer = setTimeout(poll, delay);
     });
+  }
+
+  // Быстрые кнопки над полем ввода: только когда анкета пройдена, иначе «План на завтра» ушло бы ответом на вопрос анкеты
+  var QUICK = [["📅 План на завтра", "send", "План на завтра"], ["📋 Моя программа", "send", "Моя программа"],
+               ["🎯 Техника", "send", "Техника"], ["📝 Пример отчёта", "fill", "Жим 80 3х8, присед 90 3х6"]];
+
+  function renderQuick() {
+    var show = !!(me && me.ready && all.length > 0);
+    quickBox.hidden = !show;
+    if (!show || quickBox.childNodes.length) return;
+    QUICK.forEach(function (q) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn";
+      b.textContent = q[0];
+      b.addEventListener("click", function () {
+        if (q[1] === "send") { send(q[2]); return; }
+        input.value = q[2];
+        autosize();
+        input.focus();
+      });
+      quickBox.appendChild(b);
+    });
+  }
+
+  function refreshMe() {
+    api("/api/me").then(function (r) { return r.json(); }).then(function (d) { me = d; renderQuick(); }).catch(function () {});
   }
 
   function send(text) {
@@ -373,6 +403,7 @@
     el("accountVk").textContent = me.vk_linked ? "VK: привязан ✓" : "VK: не привязан";
     el("accountAddVk").hidden = me.vk_linked || !me.vk_login_enabled;
     el("accountAddLogin").hidden = !!me.login;
+    el("accountPassword").hidden = !me.login;
     el("accountTz").textContent = "Часовой пояс: " + me.timezone + (me.timezone_set ? "" : " (по умолчанию)");
     var browserTz = detectTz();
     var differs = browserTz && browserTz !== me.timezone;
@@ -555,6 +586,60 @@
     } catch (e) {}
   });
 
+  // ---------- смена пароля ----------
+  var PW_ERRORS = {
+    bad_password: "Пароль: от 8 до 128 символов и не такой же, как логин.",
+    bad_credentials: "Неверный текущий пароль.",
+    too_many_attempts: "Слишком много попыток. Подожди несколько минут.",
+    no_login: "Логин не задан: создай логин и пароль в разделе «Аккаунт».",
+    login_required: "Войди заново."
+  };
+
+  function openPassword() {
+    var fresh = !!(me && me.recent_vk_login);    // только что вошли через VK: старый пароль не нужен
+    el("pwOldRow").hidden = fresh;
+    el("pwHint").textContent = (fresh ? "Ты вошёл через VK, старый пароль не нужен. " : "") +
+      "От 8 символов, не такой же, как логин. Входы на других устройствах закроются.";
+    el("pwOld").value = "";
+    el("pwNew").value = "";
+    el("pwError").hidden = true;
+    if (!el("pwDialog").open) el("pwDialog").showModal();
+    (fresh ? el("pwNew") : el("pwOld")).focus();
+  }
+
+  function submitPassword(e) {
+    e.preventDefault();
+    var body = { new_password: el("pwNew").value };
+    if (!el("pwOldRow").hidden) body.old_password = el("pwOld").value;
+    el("pwSubmit").disabled = true;
+    api("/api/auth/password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
+      })
+      .then(function (res) {
+        if (res.ok) { el("pwDialog").close(); showToast("Пароль изменён ✓"); refreshMe(); return; }
+        el("pwError").textContent = PW_ERRORS[res.data.error] || (res.status >= 500 ? "Сервер временно недоступен. Попробуй ещё раз." : "Не получилось. Попробуй ещё раз.");
+        el("pwError").hidden = false;
+      })
+      .catch(function () { el("pwError").textContent = "Нет связи с сервером."; el("pwError").hidden = false; })
+      .then(function () { el("pwSubmit").disabled = false; });
+  }
+
+  el("pwForm").addEventListener("submit", submitPassword);
+  el("pwCancel").addEventListener("click", function () { el("pwDialog").close(); });
+  el("accountPassword").addEventListener("click", function () { dlg2.close(); openPassword(); });
+  // «Забыли пароль?»: заходим через VK (если VK привязан к этому логину), и сразу открывается смена пароля без старого
+  el("authForgot").addEventListener("click", function () {
+    if (!(me && me.vk_login_enabled)) {
+      el("authError").textContent = "Сбросить пароль без привязанного VK нельзя: напиши администратору.";
+      el("authError").hidden = false;
+      return;
+    }
+    try { sessionStorage.setItem("forgot", "1"); } catch (e) {}
+    dlg.close();
+    startVk();
+  });
+
   authForm.addEventListener("submit", submitAuth);
   el("authSwitch").addEventListener("click", function () { setAuthMode(authMode === "login" ? "register" : "login"); });
   el("authCancel").addEventListener("click", function () { dlg.close(); });
@@ -563,6 +648,11 @@
     api("/api/me").then(function (r) { return r.json(); }).then(function (data) {
       me = data;
       renderAccount();
+      renderQuick();
+      var forgot = false;
+      try { forgot = sessionStorage.getItem("forgot") === "1"; sessionStorage.removeItem("forgot"); } catch (e) {}
+      if (forgot && me.login && me.recent_vk_login) openPassword();
+      else if (forgot) showToast("Вход через VK не привязан к логину: пароль сбросить нельзя.");
       if (!me.authenticated) openAuth("login");   // гостевой режим выключен — сначала вход
       else if (!me.timezone_set && detectTz()) saveTz(detectTz());   // первый заход: берём пояс из браузера
       poll();

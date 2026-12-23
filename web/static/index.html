@@ -25,10 +25,12 @@
   <main id="log" class="log" aria-live="polite"></main>
   <div id="start" class="start" hidden>
     <p>Я составлю тренировки под твою цель и буду пересчитывать веса по твоим отчётам.</p>
+    <p class="hint">Пиши обычными словами: «план на завтра», «покажи технику жима», «заменить присед». После тренировки пришли отчёт, например «Жим 80 3х8, присед 90 3х6».</p>
     <button id="startBtn" type="button" class="btn primary">Начать</button>
   </div>
   <div id="typing" class="typing" hidden><span></span><span></span><span></span></div>
   <div id="toast" class="toast" role="status" hidden></div>
+  <div id="quick" class="quick" hidden></div>
   <form id="form" class="composer" autocomplete="off">
     <textarea id="input" rows="1" maxlength="4000" placeholder="Сообщение" aria-label="Сообщение"></textarea>
     <button id="send" type="submit" class="btn send" aria-label="Отправить">➤</button>
@@ -53,6 +55,7 @@
       <button id="authCancel" type="button" class="btn">Отмена</button>
     </div>
     <button id="authSwitch" type="button" class="link"></button>
+    <button id="authForgot" type="button" class="link">Забыли пароль?</button>
     <button id="authVk" type="button" class="btn vk" hidden>Войти через VK</button>
   </form>
 </dialog>
@@ -71,10 +74,29 @@
       <button id="accountEnableNotify" type="button" class="btn" hidden>Включить уведомления</button>
       <button id="accountAddVk" type="button" class="btn vk" hidden>Привязать VK</button>
       <button id="accountAddLogin" type="button" class="btn" hidden>Создать логин и пароль</button>
+      <button id="accountPassword" type="button" class="btn" hidden>Сменить пароль</button>
       <button id="accountLogout" type="button" class="btn">Выйти</button>
       <button id="accountClose" type="button" class="link">Закрыть</button>
     </div>
   </div>
+</dialog>
+
+<dialog id="pwDialog" aria-labelledby="pwTitle">
+  <form id="pwForm" novalidate>
+    <h2 id="pwTitle">Смена пароля</h2>
+    <label id="pwOldRow">Текущий пароль
+      <input id="pwOld" type="password" autocomplete="current-password" maxlength="128">
+    </label>
+    <label>Новый пароль
+      <input id="pwNew" type="password" autocomplete="new-password" maxlength="128">
+    </label>
+    <p id="pwHint" class="hint">От 8 символов, не такой же, как логин. Входы на других устройствах закроются.</p>
+    <p id="pwError" class="err" role="alert" hidden></p>
+    <div class="actions">
+      <button id="pwSubmit" type="submit" class="btn primary">Сохранить</button>
+      <button id="pwCancel" type="button" class="btn">Отмена</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog id="vkDialog" aria-labelledby="vkTitle">

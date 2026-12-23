@@ -471,6 +471,40 @@ def next_workout_document(user_id: int, prog: Dict[str, Any], today: Optional[da
     return _plan_document("Ближайшая тренировка", day, current)
 
 
+_WEEKDAY_NOM = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+_WEEKDAY_ACC = ["в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу", "в воскресенье"]
+_MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+
+
+def _date_ru(day: datetime.date) -> str:
+    return f"{day.day} {_MONTHS_GEN[day.month - 1]}"
+
+
+def next_workout_note(user_id: int, today: datetime.date, day_arg: str) -> str:
+    """
+    Пояснение перед ближайшей тренировкой, когда спросили про конкретный день («план на завтра»): есть ли тренировка
+    именно в этот день. Пустая строка — день не называли.
+    """
+    if day_arg not in ("today", "tomorrow"):
+        return ""
+    target = today if day_arg == "today" else today + datetime.timedelta(days=1)
+    when = next_workout_date(user_id, today)
+    if when == target:
+        word = "Сегодня" if day_arg == "today" else "Завтра"
+        return f"{word} тренировка: {_WEEKDAY_NOM[when.weekday()]}, {_date_ru(when)}."
+    delta = (when - today).days
+    if delta == 0:
+        ahead = f"сегодня, {_date_ru(when)}"
+    elif delta == 1:
+        ahead = f"завтра, {_date_ru(when)}"
+    elif delta == 2:
+        ahead = f"послезавтра, {_date_ru(when)}"
+    else:
+        ahead = f"{_WEEKDAY_ACC[when.weekday()]}, {_date_ru(when)}"
+    first = "Завтра отдых." if day_arg == "tomorrow" else "Сегодня тренировки нет."
+    return f"{first} Ближайшая тренировка — {ahead}."
+
+
 def cycle_day_name(
     user_id: int, prog: Dict[str, Any], when: Optional[datetime.date] = None, cycle: Optional[Dict[str, Any]] = None,
 ) -> str:

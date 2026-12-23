@@ -59,6 +59,7 @@ HELP_TEXT = (
     "/напоминания_выкл — выключить напоминания о тренировках (/reminders_off)\n"
     "/напоминания_вкл — включить напоминания обратно (/reminders_on)\n"
     "/пояс — часовой пояс для напоминаний, например «/пояс Екатеринбург» (/timezone)\n"
+    "/аккаунт — логин на сайте, привязка VK, пояс, напоминания (/account)\n"
     "/web — как открыть веб-версию; /web_logout — закрыть все входы с сайта\n"
     "/меню — кнопки с командами\n"
     "/помощь — эта подсказка (/help)"
@@ -383,6 +384,26 @@ def _onboarding(user_id: int, text: str, user: dict, now: datetime.datetime, sen
         send(response, keyboard)
 
 
+def _account_text(user_id: int) -> str:
+    """Что известно об аккаунте: логин на сайте, привязка VK, пояс, напоминания, программа (одинаково в VK и в вебе)."""
+    profile = db.get_user_profile(user_id) or {}
+    login = db.get_login(user_id)
+    timezone = db.get_user_timezone(user_id)
+    prog = db.get_active_program(user_id)
+    lines = ["👤 Твой аккаунт"]
+    lines.append(f"• Вход на сайте: логин «{login}»" if login else
+                 "• Вход на сайте: логин и пароль не заданы (на сайте войди через VK и создай их в разделе «Аккаунт»)")
+    lines.append("• VK: привязан ✓" if db.get_external_id(user_id, "vk") is not None else
+                 "• VK: не привязан (на сайте: кнопка с логином → «Привязать VK»)")
+    lines.append(f"• Часовой пояс: {timezone}" if timezone else "• Часовой пояс: по умолчанию, сменить — /пояс")
+    lines.append("• Напоминания: включены (выключить — /напоминания_выкл)" if profile.get("reminders_enabled", True) else
+                 "• Напоминания: выключены (включить — /напоминания_вкл)")
+    lines.append(f"• Программа: «{prog.get('title') or 'без названия'}», тренировок в цикле: {len(prog.get('days') or [])}"
+                 if prog else "• Программа: ещё нет (/новая)")
+    lines.append("Как открыть сайт и связать аккаунты — /web.")
+    return "\n".join(lines)
+
+
 def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_file: SendFile = None) -> None:
     low = text.lower().split()
     cmd = low[0] if low else ""
@@ -395,9 +416,14 @@ def _command(user_id: int, text: str, now: datetime.datetime, send: Send, send_f
             _deliver_doc(coach.program_document(prog), send_file, send, fallback_text=coach.format_program_for_view(prog))
         else:
             send(coach.NO_PROGRAM_TEXT)
+    elif cmd == "/account":
+        send(_account_text(user_id))
     elif cmd in ("/next_workout", "/next"):
         prog = db.get_active_program(user_id)
         if prog:
+            note = coach.next_workout_note(user_id, now.date(), low[1] if len(low) > 1 else "")
+            if note:   # спросили про «завтра»/«сегодня»: сначала скажем, есть ли тренировка в этот день
+                send(note)
             # только ближайшая тренировка (в файле); текстом — если файл отправить не удалось
             _deliver_doc(coach.next_workout_document(user_id, prog, now.date()), send_file, send)
         else:

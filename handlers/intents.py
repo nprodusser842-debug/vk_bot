@@ -183,6 +183,15 @@ def _tech_query(low: str) -> str:
     return re.sub(r"\s+", " ", _TECH_FILLER_RE.sub(" ", low)).strip()
 
 
+def _next_day_arg(low: str) -> str:
+    """«план на завтра» -> tomorrow, «что делать сегодня» -> today: по этому бот скажет, если в тот день тренировки нет."""
+    if re.search(r"\bзавтра\w*", low):
+        return "tomorrow"
+    if re.search(r"\bсегодня\w*", low):
+        return "today"
+    return ""
+
+
 def detect(text: str) -> Optional[Intent]:
     """Разбирает свободную формулировку по правилам; None — не поняли (дальше решает модель или подсказка)."""
     low = _norm(text)
@@ -223,7 +232,7 @@ def detect(text: str) -> Optional[Intent]:
         rest = [w for w in (low[:m.start()] + " " + low[m.end():]).split() if w not in _GENERIC_WORDS]
         return Intent("/refresh") if len(rest) <= 2 else Intent("/adjust", (text or "").strip())
     if _NEXT_RE.search(low):
-        return Intent("/next_workout")
+        return Intent("/next_workout", _next_day_arg(low))
     if _MYPROG_RE.search(low):
         return Intent("/my_program")
     if _TECH_RE.search(low):
