@@ -25,6 +25,7 @@
   var waitingSince = 0;
   var all = [];              // все сообщения, нужны чтобы показывать кнопки только у последнего ответа
   var timer = null;
+  var failures = 0;          // опросов подряд не удалось: после двух показываем статус, паузы между повторами растут
   var polling = false;       // запрос за новыми сообщениями уже идёт: второй параллельный не запускаем
   var seen = {};             // id уже показанных сообщений: защита от дублей, если ответы на два опроса пересеклись
 
@@ -204,7 +205,10 @@
     clearTimeout(timer);
     if (polling) return;   // текущий опрос сам назначит следующий
     polling = true;
-    api("/api/messages?after=" + lastId).then(function (r) { return r.json(); }).then(function (data) {
+    api("/api/messages?after=" + lastId).then(function (r) {
+      if (!r.ok) { var err = new Error("http"); err.status = r.status; throw err; }   // ответ-ошибка сервера, а не обрыв связи
+      return r.json();
+    }).then(function (data) {
       var fresh = (data.messages || []).filter(function (m) { return !seen[m.id]; });
       if (fresh.length) {
         var incoming = [];
@@ -218,14 +222,20 @@
         if (loaded && incoming.length) notifyIncoming(incoming);
       }
       loaded = true;
+      failures = 0;
       statusEl.textContent = "";
       startBox.hidden = all.length > 0;   // пустая история — показываем «Начать»
-    }).catch(function () {
-      statusEl.textContent = "нет связи…";
+    }).catch(function (e) {
+      failures += 1;
+      if (failures >= 2) {   // единичный сбой (смена сети, перезапуск сервера) не показываем: следующий опрос всё исправит
+        statusEl.textContent = navigator.onLine === false ? "нет интернета…"
+          : (e && e.status ? "сервер временно не отвечает, переподключаюсь…" : "нет связи, переподключаюсь…");
+      }
     }).then(function () {
       polling = false;
       updateTyping();
       var delay = waiting ? 1500 : (document.hidden ? 15000 : 5000);
+      if (failures > 0) delay = Math.min(30000, 3000 * Math.pow(2, failures - 1));   // 3, 6, 12, 24, 30 секунд
       timer = setTimeout(poll, delay);
     });
   }
@@ -242,6 +252,7 @@
       if (r.status === 429) { showToast("Слишком много сообщений. Подожди минуту."); return; }
       if (r.status === 413) { showToast("Сообщение слишком длинное."); return; }
       if (r.status === 401) { openAuth("login"); return; }
+      if (r.status >= 500) { showToast("Сервер временно недоступен. Сообщение не отправлено — попробуй ещё раз через минуту."); return; }
       if (!r.ok) { showToast("Не удалось отправить. Попробуй ещё раз."); return; }
       input.value = "";
       autosize();
@@ -249,7 +260,8 @@
       waitingSince = Date.now();
       poll();
     }).catch(function () {
-      showToast("Нет связи с сервером.");
+      showToast(navigator.onLine === false ? "Нет интернета. Сообщение не отправлено — попробуй ещё раз."
+        : "Нет связи с сервером. Сообщение не отправлено — попробуй ещё раз.");
     }).then(function () {
       sendBtn.disabled = false;
       input.focus();
@@ -270,6 +282,7 @@
   });
   document.getElementById("startBtn").addEventListener("click", function () { send("Привет"); });
   document.addEventListener("visibilitychange", function () { if (!document.hidden) { clearUnread(); poll(); } });
+  window.addEventListener("online", function () { failures = 0; poll(); });
 
   // ---------- вход и регистрация ----------
   var ERRORS = {

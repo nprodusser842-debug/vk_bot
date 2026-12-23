@@ -148,6 +148,27 @@ def _take_llm_slot(user_id: int, today: str) -> bool:
         return True
 
 
+def _refund_llm_slot(user_id: int, today: str, exc: Exception) -> None:
+    """Запрос к модели не состоялся (нет денег, нет связи…): возвращаем обращение в дневной лимит человека."""
+    if not (isinstance(exc, llm.LLMError) and exc.kind in llm.UNBILLED_KINDS):
+        return
+    with _usage_lock:
+        day, count = _usage.get(user_id, (today, 0))
+        if day == today and count > 0:
+            _usage[user_id] = (day, count - 1)
+
+
+OWNER_SIDE_FAIL_TEXT = (
+    "⚠️ Тренер сейчас недоступен: сбой на нашей стороне, не по твоей вине. "
+    "Попробуй позже — программа и данные сохранены."
+)
+
+
+def _fail_text(exc: Exception, default: str) -> str:
+    """Деньги или ключ на нашей стороне быстро не починятся: не обещаем «через минуту»."""
+    return OWNER_SIDE_FAIL_TEXT if llm.is_owner_side(exc) else default
+
+
 # ======================================================================
 # Вспомогательное
 # ======================================================================
@@ -258,7 +279,8 @@ def _generate_program(
         program_id = db.save_program(user_id, prog["title"], "ai_generated", prog["days"], overview=prog.get("overview"))
     except (llm.LLMError, ValueError) as exc:
         log.error("Генерация программы для %s не удалась: %s", user_id, exc)
-        send(GENERATION_FAIL_TEXT)
+        _refund_llm_slot(user_id, now.date().isoformat(), exc)
+        send(_fail_text(exc, GENERATION_FAIL_TEXT))
         return
     if fresh_start:   # только после успеха: если программу составить не удалось, прежняя история остаётся
         db.clear_training_history(user_id, program_id)
@@ -298,7 +320,8 @@ def _adjust_program(user_id: int, request: str, now: datetime.datetime, send: Se
             db.add_exclusions(user_id, result.get("exclude") or [])
     except (llm.LLMError, ValueError) as exc:
         log.error("Правка программы пользователя %s не удалась: %s", user_id, exc)
-        send(ADJUST_FAIL_TEXT)
+        _refund_llm_slot(user_id, now.date().isoformat(), exc)
+        send(_fail_text(exc, ADJUST_FAIL_TEXT))
         return
     if prog is None:
         send(result["message"])
@@ -328,7 +351,8 @@ def _import_custom_program(
         program_id = db.save_program(user_id, prog["title"], "custom", prog["days"])
     except (llm.LLMError, ValueError) as exc:
         log.error("Импорт программы пользователя %s не удался: %s", user_id, exc)
-        send(CUSTOM_FAIL_TEXT)
+        _refund_llm_slot(user_id, now.date().isoformat(), exc)
+        send(_fail_text(exc, CUSTOM_FAIL_TEXT))
         return
     if fresh_start:
         db.clear_training_history(user_id, program_id)
@@ -462,6 +486,7 @@ def _llm_intent(user_id: int, text: str, now: datetime.datetime) -> Optional[int
         return intents.classify_with_llm(text)
     except (llm.LLMError, ValueError) as exc:
         log.warning("Не удалось разобрать свободную формулировку: %s", exc)
+        _refund_llm_slot(user_id, now.date().isoformat(), exc)
         return None
 
 
