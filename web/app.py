@@ -4,6 +4,8 @@
 """
 
 import hmac
+import logging
+import logging.handlers
 import os
 import threading
 import time
@@ -11,6 +13,7 @@ from collections import defaultdict, deque
 from typing import Deque, Dict, Optional
 from urllib.parse import quote, urlparse
 
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 
@@ -23,6 +26,10 @@ from web.service import MAX_TEXT_CHARS, WebChat
 COOKIE_NAME = "session"
 NEW_ACCOUNTS_PER_HOUR = 20  # защита от массового создания гостевых аккаунтов с одного адреса
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SLOW_API_SECONDS = 3.0   # запросы к /api/ дольше этого попадают в журнал: по ним видно, где «тормозит» хостинг
+
+log = logging.getLogger("trainer-bot.web")
 
 _new_account_hits: Dict[str, Deque[float]] = defaultdict(deque)
 _new_account_lock = threading.Lock()
@@ -56,6 +63,21 @@ def _allow_vk_start(ip: str) -> bool:
         return True
 
 
+def _setup_web_logging() -> None:
+    """
+    Под Passenger логирование не настроено, и ошибки теряются среди служебных записей хостинга. Тогда пишем в web.log
+    (рядом с bot.log). Включается само под Passenger или явно: WEB_LOG_FILE=путь. Когда логи уже настроены (бот), не трогаем.
+    """
+    path = os.getenv("WEB_LOG_FILE", "").strip() or (os.path.join(PROJECT_DIR, "web.log") if os.getenv("PASSENGER_APP_ENV") else "")
+    root = logging.getLogger()
+    if not path or root.handlers:
+        return
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=500_000, backupCount=2, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+
+
 def create_app(
     chat: WebChat, secure_cookies: bool = False, invite_code: Optional[str] = None, allow_guests: bool = True,
     allow_vk_login: bool = True, trust_proxy: bool = False,
@@ -71,6 +93,25 @@ def create_app(
     if trust_proxy:
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+    _setup_web_logging()
+
+    @app.before_request
+    def start_timer() -> None:
+        g.started = time.monotonic()
+
+    @app.errorhandler(HTTPException)
+    def http_error(exc: HTTPException):
+        # Для API всегда JSON: клиент по нему отличает ответ сервера от обрыва связи (раньше приходила HTML-страница)
+        if request.path.startswith("/api/"):
+            return jsonify({"error": (exc.name or "error").lower().replace(" ", "_")}), exc.code
+        return exc
+
+    @app.errorhandler(Exception)
+    def unhandled_error(exc: Exception):
+        log.exception("Необработанная ошибка: %s %s", request.method, request.path)
+        if request.path.startswith("/api/"):
+            return jsonify({"error": "server_error"}), 500
+        return Response("Внутренняя ошибка сервера", status=500, mimetype="text/plain")
 
     @app.after_request
     def security_headers(resp: Response) -> Response:
@@ -84,6 +125,9 @@ def create_app(
         )
         if request.path.startswith("/api/"):
             resp.headers["Cache-Control"] = "no-store"
+            took = time.monotonic() - g.get("started", time.monotonic())
+            if resp.status_code >= 500 or took >= SLOW_API_SECONDS:
+                log.warning("%s %s -> %s за %.1f с", request.method, request.path, resp.status_code, took)
         new_token = g.get("new_token")
         if new_token:
             resp.set_cookie(

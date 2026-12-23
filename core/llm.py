@@ -9,6 +9,8 @@ import os
 import re
 from typing import Any, Dict, List
 
+from core import alerts
+
 log = logging.getLogger("trainer-bot.llm")
 
 MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
@@ -50,6 +52,16 @@ def classify_error(exc: Exception) -> str:
         if code >= 500:
             return "server"
     return "unknown"
+
+
+# Запрос к модели не состоялся (деньги не списаны): дневной лимит человека при таком сбое возвращаем
+UNBILLED_KINDS = {"no_key", "auth", "balance", "rate_limit", "timeout", "network", "server"}
+# Сбой на нашей стороне (деньги, ключ): человеку честно говорим, что это не его вина и быстро не пройдёт
+OWNER_SIDE_KINDS = {"no_key", "auth", "balance"}
+
+
+def is_owner_side(exc: Exception) -> bool:
+    return isinstance(exc, LLMError) and exc.kind in OWNER_SIDE_KINDS
 
 
 KIND_HINTS = {
@@ -107,15 +119,19 @@ def chat_json(messages: List[Dict[str, str]], temperature: float = 0.3, max_toke
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
-            return extract_json(response.choices[0].message.content)
+            data = extract_json(response.choices[0].message.content)
+            alerts.record_success()
+            return data
         except LLMError as exc:
             last_error = exc
             if exc.kind == "no_key":
+                alerts.record_failure("no_key")
                 raise
             log.warning("Попытка %s: %s", attempt, exc)
         except Exception as exc:  # сеть, лимиты, 5xx
             kind = classify_error(exc)
             hint = KIND_HINTS.get(kind)
+            alerts.record_failure(kind)
             raise LLMError(
                 f"Ошибка запроса к модели [{kind}]{': ' + hint if hint else ''}. Подробности: {exc}", kind=kind
             ) from exc

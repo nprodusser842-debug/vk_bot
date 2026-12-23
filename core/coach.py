@@ -30,6 +30,10 @@ NO_PROGRAM_TEXT = (
     "• Или пришли свою программу одним сообщением (упражнения, подходы, веса)."
 )
 LLM_FAIL_TEXT = "⚠️ Не получилось получить ответ тренера (сервис временно недоступен). Отчёт не потерян — отправь его ещё раз через минуту."
+LLM_OWNER_SIDE_TEXT = (
+    "⚠️ Тренер сейчас недоступен: сбой на нашей стороне, не по твоей вине. "
+    "Отчёт не потерян — отправь его ещё раз позже, когда сервис заработает."
+)
 
 
 def is_correction(text: str) -> bool:
@@ -822,7 +826,7 @@ def process_workout_report(
         result = llm.chat_json(messages, temperature=0.2, max_tokens=2500)
     except llm.LLMError as exc:
         log.error("Ошибка модели при разборе отчёта: %s", exc)
-        return LLM_FAIL_TEXT
+        return LLM_OWNER_SIDE_TEXT if llm.is_owner_side(exc) else LLM_FAIL_TEXT
 
     status = str(result.get("status", "")).strip().lower()
     message = str(result.get("message") or "").strip()

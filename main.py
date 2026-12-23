@@ -37,7 +37,7 @@ import vk_api
 from vk_api.longpoll import VkEventType, VkLongPoll
 from vk_api.utils import get_random_id
 
-from core import refresh, reminders, tzutil
+from core import alerts, refresh, reminders, tzutil
 from db import database as db
 from handlers import lifecycle, linking, router
 
@@ -308,6 +308,18 @@ class Bot:
 
     # ---------- напоминания ----------
 
+    def _alerts_loop(self) -> None:
+        """Раз в 30 секунд отправляет владельцу накопленные оповещения о сбоях модели (см. core/alerts.py)."""
+        def send_to_owner(owner: int, text: str) -> bool:
+            return self._send_one(owner, {"user_id": owner, "random_id": get_random_id(), "message": text})
+
+        while not self._stop_event.is_set():
+            try:
+                alerts.flush(send_to_owner)
+            except Exception:
+                log.exception("Ошибка в цикле оповещений")
+            self._stop_event.wait(30)
+
     def _reminder_loop(self) -> None:
         """
         Раз в REMINDER_CHECK_INTERVAL секунд проверяет, не настал ли час рассылки напоминаний — отдельно для каждого
@@ -421,6 +433,8 @@ class Bot:
     def run(self) -> None:
         log.info("Бот запущен (часовой пояс: %s, потоков: %s)", TZ.key, WORKERS)
         threading.Thread(target=self._reminder_loop, name="reminders", daemon=True).start()
+        threading.Thread(target=self._alerts_loop, name="alerts", daemon=True).start()
+        log.info("Оповещения владельцу о сбоях: %s", "включены" if alerts.enabled() else "выключены (не задан ADMIN_VK_ID)")
         group_id = self._resolve_group_id()
         if group_id and "web.app" in sys.modules:
             sys.modules["web.app"].settings["vk_group_id"] = group_id  # сайт покажет ссылку на сообщения сообщества
