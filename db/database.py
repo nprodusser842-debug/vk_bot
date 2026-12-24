@@ -503,6 +503,30 @@ def prune_messages(days: int = MESSAGE_RETENTION_DAYS) -> int:
         ).rowcount
 
 
+FILE_REMOVED_NOTE = "\n(файл удалён по сроку хранения — запроси план заново)"
+
+
+def file_retention_days() -> int:
+    """Сколько дней хранить Word-файлы в истории: FILE_RETENTION_DAYS из .env, по умолчанию 14."""
+    raw = os.getenv("FILE_RETENTION_DAYS", "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else 14
+
+
+def prune_files(days: Optional[int] = None) -> int:
+    """
+    Убирает Word-файлы из старых сообщений (текст остаётся, к нему дописывается пояснение). Файл всегда можно получить
+    заново («моя программа», «план на завтра»), а каждая копия весит ~37 КБ и попадает во все резервные копии базы.
+    Возвращает, сколько файлов убрано.
+    """
+    days = file_retention_days() if days is None else days
+    with get_connection() as conn:
+        return conn.execute(
+            "UPDATE messages SET file_data = NULL, text = text || ? "
+            "WHERE file_data IS NOT NULL AND created_at < datetime('now', ?)",
+            (FILE_REMOVED_NOTE, f"-{int(days)} days"),
+        ).rowcount
+
+
 # ==================== ВЕБ-СЕССИИ ====================
 
 SESSION_DAYS = 90

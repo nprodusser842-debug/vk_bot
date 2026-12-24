@@ -28,6 +28,8 @@
   var timer = null;
   var failures = 0;          // опросов подряд не удалось: после двух показываем статус, паузы между повторами растут
   var polling = false;       // запрос за новыми сообщениями уже идёт: второй параллельный не запускаем
+  var lastActivity = Date.now();   // последнее действие человека (ввод, нажатие, новое сообщение): чем дольше тишина, тем реже опрос
+  var nextDelay = 5000;      // пауза до ближайшего опроса: если она длинная, а человек вернулся, опрашиваем сразу
   var seen = {};             // id уже показанных сообщений: защита от дублей, если ответы на два опроса пересеклись
 
   function api(path, opts) {
@@ -203,6 +205,22 @@
     if (!typing.hidden && nearBottom() && !selecting()) log.scrollTop = log.scrollHeight;
   }
 
+  // Пауза между опросами: быстро, пока человек что-то делает или ждёт ответ бота, и всё реже, пока вкладка простаивает
+  // (меньше запросов к хостингу). При сбоях паузы растут отдельно (см. failures).
+  function pollDelay() {
+    if (failures > 0) return Math.min(30000, 3000 * Math.pow(2, failures - 1));   // 3, 6, 12, 24, 30 секунд
+    if (waiting) return 1500;
+    var idle = Date.now() - lastActivity;
+    if (document.hidden) return idle > 600000 ? 60000 : 15000;
+    return idle > 600000 ? 30000 : (idle > 120000 ? 10000 : 5000);
+  }
+
+  function activity() {
+    var wasSlow = nextDelay > 6000;
+    lastActivity = Date.now();
+    if (wasSlow && !polling) poll();   // вернулись после долгой тишины: не ждём длинную паузу
+  }
+
   function poll() {
     clearTimeout(timer);
     if (polling) return;   // текущий опрос сам назначит следующий
@@ -220,6 +238,7 @@
           lastId = Math.max(lastId, m.id);
           if (m.direction === "out") { waiting = false; incoming.push(m); }
         });
+        lastActivity = Date.now();
         render();
         if (loaded && incoming.length) notifyIncoming(incoming);
         if (incoming.length && me && !me.ready) refreshMe();   // бот мог закончить анкету: тогда появятся быстрые кнопки
@@ -237,9 +256,8 @@
     }).then(function () {
       polling = false;
       updateTyping();
-      var delay = waiting ? 1500 : (document.hidden ? 15000 : 5000);
-      if (failures > 0) delay = Math.min(30000, 3000 * Math.pow(2, failures - 1));   // 3, 6, 12, 24, 30 секунд
-      timer = setTimeout(poll, delay);
+      nextDelay = pollDelay();
+      timer = setTimeout(poll, nextDelay);
     });
   }
 
@@ -288,6 +306,7 @@
       autosize();
       waiting = true;
       waitingSince = Date.now();
+      lastActivity = waitingSince;
       poll();
     }).catch(function () {
       showToast(navigator.onLine === false ? "Нет интернета. Сообщение не отправлено — попробуй ещё раз."
@@ -311,7 +330,9 @@
     if (e.key === "Enter" && !e.shiftKey && !touch) { e.preventDefault(); send(input.value); }
   });
   document.getElementById("startBtn").addEventListener("click", function () { send("Привет"); });
-  document.addEventListener("visibilitychange", function () { if (!document.hidden) { clearUnread(); poll(); } });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) { lastActivity = Date.now(); clearUnread(); poll(); } });
+  ["pointerdown", "keydown", "touchstart"].forEach(function (ev) { document.addEventListener(ev, activity, { passive: true }); });
+  window.addEventListener("focus", activity);
   window.addEventListener("online", function () { failures = 0; poll(); });
 
   // ---------- вход и регистрация ----------
