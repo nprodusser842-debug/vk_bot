@@ -7,6 +7,8 @@
                                          Можно запускать, пока бот работает: копия получается целостной.
   python manage.py check-llm           — проверка связи с DeepSeek: ключ, баланс, сеть. Показывает точную причину,
                                          если бот отвечает «сервис временно недоступен».
+  python manage.py cleanup [--vacuum] — убрать старые Word-файлы и сообщения из базы сейчас; --vacuum ещё и сжимает файл
+                                         базы (делайте при остановленном боте: kill $(cat ~/vk_bot/bot.pid))
   python manage.py health [--no-llm]   — полный отчёт о состоянии: настройки, база, бот, связь с VK и DeepSeek, бэкапы,
                                          оповещения. --no-llm — не делать тестовый запрос к DeepSeek.
 """
@@ -114,6 +116,30 @@ def check_llm() -> int:
 
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def cleanup(vacuum: bool = False) -> int:
+    """Чистка базы вручную: старые файлы и сообщения (бот делает это раз в сутки сам); по желанию — сжатие файла базы."""
+    if not os.path.exists(db.DB_FILE):
+        print(f"База данных не найдена: {db.DB_FILE}")
+        return 1
+    before = os.path.getsize(db.DB_FILE)
+    files, messages = db.prune_files(), db.prune_messages()
+    print(f"Убрано Word-файлов старше {db.file_retention_days()} дней: {files}; удалено сообщений старше {db.MESSAGE_RETENTION_DAYS} дней: {messages}")
+    if vacuum:
+        try:
+            conn = sqlite3.connect(db.DB_FILE, timeout=60)
+            try:
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+        except sqlite3.OperationalError as exc:
+            print(f"Сжать базу не удалось ({exc}). Остановите бота и повторите: kill $(cat ~/vk_bot/bot.pid)")
+            return 1
+    after = os.path.getsize(db.DB_FILE)
+    print(f"Размер базы: {before / 1_048_576:.1f} МБ -> {after / 1_048_576:.1f} МБ"
+          + ("" if vacuum else " (файл не уменьшается, пока не сделать --vacuum; освобождённое место используется заново)"))
+    return 0
 
 
 def _load_env() -> None:
@@ -265,7 +291,9 @@ def health(llm_check: bool = True) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (2, 3) and sys.argv[1] == "health":
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "cleanup":
+        sys.exit(cleanup("--vacuum" in sys.argv[2:]))
+    elif len(sys.argv) in (2, 3) and sys.argv[1] == "health":
         sys.exit(health("--no-llm" not in sys.argv[2:]))
     elif len(sys.argv) == 2 and sys.argv[1] == "check-llm":
         sys.exit(check_llm())

@@ -357,6 +357,9 @@ class Bot:
             removed = db.prune_messages()
             if removed:
                 log.info("Из истории переписки удалено старых сообщений: %d", removed)
+            files = db.prune_files()
+            if files:
+                log.info("Из истории убрано Word-файлов старше %d дней: %d", db.file_retention_days(), files)
 
     def _reminder_tick(self, now: datetime.datetime, sent_hours_today: set, users=None) -> None:
         """
