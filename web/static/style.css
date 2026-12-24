@@ -54,6 +54,8 @@ dialog input:focus { border-color: var(--accent); }
 .btn:hover { border-color: var(--accent); }
 .btn:disabled { opacity: .5; cursor: default; }
 .btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+.quick { display: flex; gap: 8px; padding: 8px 12px 0; overflow-x: auto; scrollbar-width: none; }
+.quick .btn { flex: 0 0 auto; padding: 6px 12px; font-size: 14px; border-radius: 16px; white-space: nowrap; }
 .btn.positive { border-color: var(--pos); color: var(--pos); }
 .btn.negative { border-color: var(--neg); color: var(--neg); }
 .btn.secondary { color: var(--sec); }

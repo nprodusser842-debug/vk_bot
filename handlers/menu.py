@@ -44,6 +44,7 @@ RU_COMMANDS = {
     "напоминания_включить": "/reminders_on",
     "пояс": "/timezone",
     "часовой_пояс": "/timezone",
+    "аккаунт": "/account",
 }
 
 # Подписи кнопок меню (без эмодзи, строчными) -> команда. Работают только как всё сообщение целиком.
@@ -63,6 +64,7 @@ LABELS = {
     "часовой пояс": "/timezone",
     "напоминания вкл": "/reminders_on",
     "напоминания выкл": "/reminders_off",
+    "аккаунт": "/account",
 }
 
 _SLASH_RE = re.compile(r"^/([^\W\d]\w*)(?:\s+(.*))?$", re.DOTALL)
@@ -104,6 +106,7 @@ MENU_KEYBOARD = Keyboard.build(
         [("↩️ Откат", Color.SECONDARY), ("🚫 Исключения", Color.SECONDARY)],
         [("🆕 Новая программа", Color.SECONDARY), ("🌍 Часовой пояс", Color.SECONDARY)],
         [("🔔 Напоминания вкл", Color.SECONDARY), ("🔕 Напоминания выкл", Color.SECONDARY)],
+        [("👤 Аккаунт", Color.SECONDARY)],
     ],
     one_time=False,
     menu=True,

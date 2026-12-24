@@ -18,7 +18,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 
 from core import tzutil
-from db import database as db
+from db import database as db, web_sessions
 from handlers import linking
 from web import auth
 from web.service import MAX_TEXT_CHARS, WebChat
@@ -175,11 +175,16 @@ def create_app(
         tz_name = db.get_user_timezone(user_id)
         return {**base, "authenticated": True, "guest": login is None and not vk_linked,
                 "login": login, "vk_linked": vk_linked,
+                "ready": db.get_or_create_user(user_id).get("fsm_state") == "ACTIVE",   # анкета пройдена, программа есть
                 "timezone": tz_name or chat.tz.key, "timezone_set": tz_name is not None}
 
     @app.get("/api/me")
     def me():
-        return jsonify(me_payload(current_user(create=True)))
+        user_id = current_user(create=True)
+        payload = me_payload(user_id)
+        # вошли через VK меньше 15 минут назад: можно задать новый пароль без старого (забытый пароль)
+        payload["recent_vk_login"] = bool(user_id is not None and web_sessions.is_recent_vk_login(request.cookies.get(COOKIE_NAME)))
+        return jsonify(payload)
 
     def json_body() -> dict:
         check_origin()
@@ -283,6 +288,7 @@ def create_app(
         if row["status"] == "confirmed" and row["kind"] == "login":
             if db.claim_confirmed_code(row["id"]):
                 start_session(row["vk_account_id"])
+                web_sessions.mark_vk_login(g.new_token)
                 return jsonify({"status": "done", "me": me_payload(row["vk_account_id"])})
             return jsonify({"status": "pending"})  # параллельный запрос уже завершает вход
         if row["status"] == "done":
@@ -300,6 +306,35 @@ def create_app(
         if status != "done":
             return jsonify({"status": "failed", "reason": reason}), 403 if reason == "forbidden" else 400
         return jsonify({"status": "done", "me": me_payload(current_user())})
+
+    @app.post("/api/auth/password")
+    def change_password():
+        """Смена пароля: по старому паролю либо (забыл пароль) в течение 15 минут после входа через VK."""
+        body = json_body()
+        user_id = current_user()
+        if user_id is None:
+            return jsonify({"error": "login_required"}), 401
+        login = db.get_login(user_id)
+        if login is None:
+            return jsonify({"error": "no_login"}), 409
+        new_password, old_password = body.get("new_password"), body.get("old_password")
+        error = auth.validate_password(new_password, login) if isinstance(new_password, str) else "bad_password"
+        if error:
+            return jsonify({"error": error}), 400
+        token = request.cookies.get(COOKIE_NAME)
+        if not web_sessions.is_recent_vk_login(token):
+            ip = request.remote_addr or "?"
+            if _login_throttle.blocked(ip, login):
+                return jsonify({"error": "too_many_attempts"}), 429
+            cred = db.get_credentials_by_login(login)
+            if not (isinstance(old_password, str) and len(old_password) <= 256 and cred
+                    and auth.verify_password(old_password, cred["password_hash"])):
+                _login_throttle.fail(ip, login)
+                return jsonify({"error": "bad_credentials"}), 401
+            _login_throttle.success(ip, login)
+        db.set_password_hash(login, auth.hash_password(new_password))   # закрывает ВСЕ входы, в том числе этот
+        start_session(user_id)                                          # поэтому текущему браузеру выдаём новый
+        return jsonify({"ok": True})
 
     @app.post("/api/auth/logout")
     def logout():
