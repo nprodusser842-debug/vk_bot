@@ -6,6 +6,7 @@
 import datetime
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from core import balance, docs, exercises_db, llm, locations, progress, report_names, technique, variants, weights
@@ -774,36 +775,61 @@ def auto_skip_unreported(user_id: int, now: datetime.datetime, doc_out: Optional
     return _skip_reply(user_id, prog, now, f"📭 За {when} отчёта так и нет — считаю тренировку пропущенной. Бывает, главное вернуться в режим.", names, doc_out)
 
 
-def process_workout_report(
-    user_id: int,
-    text: str,
-    now: datetime.datetime,
-    doc_out: Optional[List[Dict[str, Any]]] = None,
-    report_date: Optional[datetime.date] = None,
-) -> str:
-    """
-    Возвращает текст ответа атлету. now — «сейчас» в часовом поясе бота.
-    Если передан список doc_out, в него добавляется описание Word-файла с планом (только при успешном ответе).
-    report_date — дата тренировки, к которой атлет отнёс отчёт, если отправил его не в тренировочный день
-    (см. report_day_options); по умолчанию — сегодня.
-    """
-    text = (text or "").strip()
+@dataclass
+class _ReportPlan:
+    """К чему относится отчёт: новый или исправление, какую тренировку по циклу ждём и что было принято раньше."""
+    user_id: int
+    prog: Dict[str, Any]
+    now: datetime.datetime
+    report_date: Optional[datetime.date]
+    today: str                                   # дата тренировки, к которой относится отчёт (ISO)
+    is_correction: bool
+    report_text: str                             # без слова «Исправление:»
+    previous_log: Optional[Dict[str, Any]]       # исправляемый отчёт
+    weights_override: Optional[Dict[int, float]]
+    expected: str                                # название дня, который ждём по циклу
+
+
+@dataclass
+class _ReportInputs:
+    """Что собрано для запроса к модели и снова нужно при разборе её ответа."""
+    messages: List[Dict[str, str]]
+    profile: Optional[Dict[str, Any]]
+    beginner: bool
+    weight_history: Dict[Any, Any]
+    last_logs: List[Dict[str, Any]]
+
+
+@dataclass
+class _ScoredReport:
+    """Итог подсчёта весов по ответу модели."""
+    updates: Dict[int, float]
+    missed_ids: set
+    weights_before: Dict[int, float]
+    weights_final: Dict[int, float]
+    message: str                                 # ответ модели + пометки о пропущенном и подсказки кода
+
+
+def _check_report_text(text: str) -> Optional[str]:
+    """Пустой или слишком длинный отчёт: готовый ответ атлету, иначе None."""
     if not text:
         return "Пришли отчёт текстом: что и с какими весами ты сделал."
     if len(text) > MAX_REPORT_CHARS:
         return f"Отчёт слишком длинный (больше {MAX_REPORT_CHARS} символов). Сократи его и отправь ещё раз."
+    return None
 
-    prog = db.get_active_program(user_id)
-    if not prog:
-        return NO_PROGRAM_TEXT
 
+def _plan_report(
+    user_id: int, prog: Dict[str, Any], text: str, now: datetime.datetime, report_date: Optional[datetime.date],
+) -> "_ReportPlan | str":
+    """Новый отчёт или исправление, и какой день ждём. Строка вместо плана — готовый ответ атлету (нечего исправлять и т. п.)."""
     today = (report_date or now.date()).isoformat()
-    is_correction = globals()["is_correction"](text)
+    corrected = is_correction(text)
     report_text = text
     previous_log: Optional[Dict[str, Any]] = None
     weights_override: Optional[Dict[int, float]] = None
 
-    if is_correction:
+    if corrected:
         previous_log = db.get_last_log(user_id, program_id=prog["id"])
         if previous_log is None:
             return "Исправлять пока нечего: принятых отчётов нет. Просто пришли отчёт."
@@ -817,10 +843,15 @@ def process_workout_report(
             return ("Отчёт за сегодня уже принят. Если нужно что-то поправить, напиши сообщение, "
                     "которое начинается с «Исправление:», например: «Исправление: присед был 95, а не 90».")
         expected = cycle_day_name(user_id, prog, report_date or now.date())
+    return _ReportPlan(user_id, prog, now, report_date, today, corrected, report_text, previous_log, weights_override, expected)
 
+
+def _build_coach_request(plan: _ReportPlan) -> _ReportInputs:
+    """Собирает сообщения для модели: программа, отчёт, история, ограничения по весам, подсказки по прогрессии."""
+    user_id, prog, now, report_date, previous_log = plan.user_id, plan.prog, plan.now, plan.report_date, plan.previous_log
     date_line = f"[Дата отправки отчёта: {now.date().isoformat()}, {DAY_NAMES_RU[now.weekday()]}]"
     if report_date and report_date != now.date():
-        date_line += f"\n[Атлет отнёс отчёт к тренировке {today} ({DAY_NAMES_RU[report_date.weekday()]}) по расписанию]"
+        date_line += f"\n[Атлет отнёс отчёт к тренировке {plan.today} ({DAY_NAMES_RU[report_date.weekday()]}) по расписанию]"
     # у новой версии программы своих отчётов ещё нет — берём историю атлета целиком, а не пустоту
     history = _history_for_model(
         user_id, None if prog.get("parent_program_id") else prog["id"],
@@ -844,9 +875,9 @@ def process_workout_report(
     messages = [
         {"role": "system", "content": COACH_SYSTEM_PROMPT},
         {"role": "user", "content": build_coach_user_message(
-            program_text=_program_text_for_model(prog, weights_override),
-            expected_day=expected,
-            report_text=report_text,
+            program_text=_program_text_for_model(prog, plan.weights_override),
+            expected_day=plan.expected,
+            report_text=plan.report_text,
             date_line=date_line,
             history_text=history or None,
             previous_report=previous_log["user_report"] if previous_log else None,
@@ -855,9 +886,106 @@ def process_workout_report(
             progress_notes=progress_notes(prog, weight_history, beginner) or None,
         )},
     ]
+    return _ReportInputs(messages, profile, beginner, weight_history, last_logs)
+
+
+def _score_report(
+    plan: _ReportPlan, inputs: _ReportInputs, day: Dict[str, Any], result: Dict[str, Any], message: str,
+) -> _ScoredReport:
+    """Новые веса по ответу модели (с проверками и лимитом скачка) и подсказки, которые дописывает код, а не модель."""
+    prog, previous_log = plan.prog, plan.previous_log
+    weights_now = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
+    # «до отчёта»: при исправлении — снимок исходного отчёта, иначе текущие веса программы
+    weights_before = {**weights_now, **(plan.weights_override or {})} if plan.is_correction else weights_now
+
+    # лимит скачка считаем от веса ДО отчёта
+    miss_notes: List[str] = []
+    missed_ids: set = set()
+    updates = _spread_to_other_days(
+        prog, day,
+        _match_updates(
+            day, result.get("updates"), weights_before, inputs.profile.get("weights_range") if inputs.profile else None,
+            history=inputs.weight_history, beginner=inputs.beginner, notes=miss_notes, missed_ids=missed_ids,
+        ),
+    )
+    weights_final = {**weights_before, **updates}
+    # код дописывает то, что не должно зависеть от настроения модели: смена упражнения при плато и подсказка новичку
+    last_reply = next((l["coach_reply"] for l in inputs.last_logs if not previous_log or l["id"] != previous_log["id"]), None)
+    hints = report_hints(day, weights_before, weights_final, inputs.weight_history, inputs.beginner, last_reply)
+    if miss_notes:
+        message = f"{message}\n\n" + "\n".join(miss_notes)
+    if hints:
+        message = f"{message}\n\n{hints}"
+    return _ScoredReport(updates, missed_ids, weights_before, weights_final, message)
+
+
+def _save_report(
+    plan: _ReportPlan, day: Dict[str, Any], scored: _ScoredReport, doc_out: Optional[List[Dict[str, Any]]],
+) -> str:
+    """План следующей тренировки, запись отчёта в БД одной транзакцией и итоговый ответ атлету."""
+    user_id, prog, now, report_date, previous_log = plan.user_id, plan.prog, plan.now, plan.report_date, plan.previous_log
+    next_day = _day_by_name(prog, expected_day_name(prog, {"day_name": day["day_name"]}))
+    # если следующая тренировка уже в новой неделе программы, в плане сразу её вариант (бицепс/трицепс чередуются)
+    next_day, plan_weights = variants.plan_view(
+        prog, next_day, scored.weights_final,
+        next_workout_date(user_id, now.date(), include_today=_is_open_slot_today(user_id, now, report_date)),
+    )
+    # План следующей тренировки — только в Word-файле; в тексте он нужен лишь если файл отправить некому (doc_out нет)
+    if doc_out is not None:
+        reply = f"{scored.message}\n\n{PLAN_IN_FILE_HINT}"
+    else:
+        reply = f"{scored.message}\n\n{_plan_text('План на следующую тренировку', next_day, plan_weights)}"
+
+    saved = db.apply_report(
+        user_id=user_id,
+        program_id=prog["id"],
+        date_str=plan.today,
+        day_name=day["day_name"],
+        report=plan.report_text,
+        reply=reply,
+        updates=scored.updates,
+        weights_before=scored.weights_before,
+        replace_log_id=previous_log["id"] if previous_log else None,
+        day_weights={ex["id"]: scored.weights_final[ex["id"]] for ex in day["exercises"]},
+        missed_ids=scored.missed_ids,
+    )
+    if not saved:
+        return "Отчёт за сегодня уже принят. Для правок начни сообщение со слова «Исправление:»."
+    if doc_out is not None:
+        doc_out.append(_plan_document("План на следующую тренировку", next_day, plan_weights))
+    return reply
+
+
+def process_workout_report(
+    user_id: int,
+    text: str,
+    now: datetime.datetime,
+    doc_out: Optional[List[Dict[str, Any]]] = None,
+    report_date: Optional[datetime.date] = None,
+) -> str:
+    """
+    Возвращает текст ответа атлету. now — «сейчас» в часовом поясе бота.
+    Если передан список doc_out, в него добавляется описание Word-файла с планом (только при успешном ответе).
+    report_date — дата тренировки, к которой атлет отнёс отчёт, если отправил его не в тренировочный день
+    (см. report_day_options); по умолчанию — сегодня.
+    Шаги: проверить текст -> понять, что это за отчёт -> спросить модель -> разобрать ответ -> посчитать веса -> сохранить.
+    """
+    text = (text or "").strip()
+    early = _check_report_text(text)
+    if early is not None:
+        return early
+
+    prog = db.get_active_program(user_id)
+    if not prog:
+        return NO_PROGRAM_TEXT
+
+    plan = _plan_report(user_id, prog, text, now, report_date)
+    if isinstance(plan, str):
+        return plan
+    inputs = _build_coach_request(plan)
 
     try:
-        result = llm.chat_json(messages, temperature=0.2, max_tokens=2500)
+        result = llm.chat_json(inputs.messages, temperature=0.2, max_tokens=2500)
     except llm.LLMError as exc:
         log.error("Ошибка модели при разборе отчёта: %s", exc)
         return LLM_OWNER_SIDE_TEXT if llm.is_owner_side(exc) else LLM_FAIL_TEXT
@@ -875,7 +1003,7 @@ def process_workout_report(
         log.error("Неожиданный status от модели: %r", status)
         return LLM_FAIL_TEXT
 
-    if report_date is None and not is_correction:
+    if report_date is None and not plan.is_correction:
         # Страховка от обхода вопроса о дне (например, «пропустил, но вот результаты: ...» в нетренировочный день)
         options = report_day_options(user_id, now)
         if options is not None:
@@ -886,56 +1014,5 @@ def process_workout_report(
         names = ", ".join(d["day_name"] for d in prog["days"])
         return f"Не смог понять, за какой день отчёт. Напиши название дня: {names}."
 
-    weights_now = {ex["id"]: ex["target_weight"] for d in prog["days"] for ex in d["exercises"]}
-    # «до отчёта»: при исправлении — снимок исходного отчёта, иначе текущие веса программы
-    weights_before = {**weights_now, **(weights_override or {})} if is_correction else weights_now
-
-    # лимит скачка считаем от веса ДО отчёта
-    miss_notes: List[str] = []
-    missed_ids: set = set()
-    updates = _spread_to_other_days(
-        prog, day,
-        _match_updates(
-            day, result.get("updates"), weights_before, profile.get("weights_range") if profile else None,
-            history=weight_history, beginner=beginner, notes=miss_notes, missed_ids=missed_ids,
-        ),
-    )
-    weights_final = {**weights_before, **updates}
-    # код дописывает то, что не должно зависеть от настроения модели: смена упражнения при плато и подсказка новичку
-    last_reply = next((l["coach_reply"] for l in last_logs if not previous_log or l["id"] != previous_log["id"]), None)
-    hints = report_hints(day, weights_before, weights_final, weight_history, beginner, last_reply)
-    if miss_notes:
-        message = f"{message}\n\n" + "\n".join(miss_notes)
-    if hints:
-        message = f"{message}\n\n{hints}"
-
-    next_day = _day_by_name(prog, expected_day_name(prog, {"day_name": day["day_name"]}))
-    # если следующая тренировка уже в новой неделе программы, в плане сразу её вариант (бицепс/трицепс чередуются)
-    next_day, plan_weights = variants.plan_view(
-        prog, next_day, weights_final,
-        next_workout_date(user_id, now.date(), include_today=_is_open_slot_today(user_id, now, report_date)),
-    )
-    # План следующей тренировки — только в Word-файле; в тексте он нужен лишь если файл отправить некому (doc_out нет)
-    if doc_out is not None:
-        reply = f"{message}\n\n{PLAN_IN_FILE_HINT}"
-    else:
-        reply = f"{message}\n\n{_plan_text('План на следующую тренировку', next_day, plan_weights)}"
-
-    saved = db.apply_report(
-        user_id=user_id,
-        program_id=prog["id"],
-        date_str=today,
-        day_name=day["day_name"],
-        report=report_text,
-        reply=reply,
-        updates=updates,
-        weights_before=weights_before,
-        replace_log_id=previous_log["id"] if previous_log else None,
-        day_weights={ex["id"]: weights_final[ex["id"]] for ex in day["exercises"]},
-        missed_ids=missed_ids,
-    )
-    if not saved:
-        return "Отчёт за сегодня уже принят. Для правок начни сообщение со слова «Исправление:»."
-    if doc_out is not None:
-        doc_out.append(_plan_document("План на следующую тренировку", next_day, plan_weights))
-    return reply
+    scored = _score_report(plan, inputs, day, result, message)
+    return _save_report(plan, day, scored, doc_out)
