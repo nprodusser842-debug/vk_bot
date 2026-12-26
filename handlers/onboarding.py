@@ -1122,6 +1122,392 @@ def parse_equipment(text: str) -> Optional[set]:
 # Основной диспетчер
 # ======================================================================
 
+def _step_new(user_id: int, draft: dict) -> Response:
+    """1. ПРИВЕТСТВИЕ И СТАРТ"""
+    _save(user_id, "STEP_GOAL", draft)
+    msg = (
+        "Привет, атлет! Я твой персональный AI-тренер по силовой подготовке. 🏋️‍♂️\n\n"
+        "Я веду прогрессию нагрузок, слежу за объемами, рассчитываю рабочие веса "
+        "и учитываю твои ограничения по суставам.\n\n"
+        "Давай настроим твой профиль. Выбери свою главную цель:"
+    )
+    return msg, get_step_keyboard("STEP_GOAL", draft)
+
+
+def _step_goal(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """2. ЦЕЛЬ"""
+    goal = parse_goal(clean_text)
+    if goal is None:
+        return _reprompt(state, draft)
+
+    draft["goal"] = goal
+    _save(user_id, "STEP_STATS", draft)
+    return STATS_PROMPT, None
+
+
+def _step_stats(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """3. ЗАМЕРЫ (РОСТ, ВЕС, ВОЗРАСТ)"""
+    stats = parse_stats(clean_text)
+    if stats is None:
+        return _reprompt(state, draft)
+
+    draft.update(stats)
+    draft["raw_stats"] = clean_text[:MAX_FREE_TEXT]
+    _save(user_id, "STEP_EXPERIENCE", draft)
+    msg = (
+        f"Зафиксировал: {stats['age']} лет, рост {stats['height']:g} см, вес {stats['weight']:g} кг.\n\n"
+        f"{EXPERIENCE_QUESTION}"
+    )
+    return msg, get_step_keyboard("STEP_EXPERIENCE", draft)
+
+
+def _step_experience(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """3.1. ОПЫТ ТРЕНИРОВОК"""
+    level = parse_experience(clean_text)
+    if level is None:
+        return _reprompt(state, draft)
+
+    draft["training_exp"] = level
+    draft["injuries"] = []
+
+    if level == "beginner":
+        _save(user_id, "STEP_INJURIES", draft)
+        msg = f"Принял!\n\n{INJURIES_PROMPT}"
+        return msg, get_step_keyboard("STEP_INJURIES", draft)
+
+    _save(user_id, "STEP_BASE_LIFTS", draft)
+    return f"Принял!\n\n{BASE_LIFTS_PROMPT}", None
+
+
+def _step_base_lifts(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """3.2. БАЗОВЫЕ ПОКАЗАТЕЛИ (для не новичков)"""
+    if len(clean_text) < MIN_BASE_LIFTS_LEN:
+        return _reprompt(state, draft)
+
+    if is_base_lifts_skip(clean_text):
+        draft["base_lifts"] = {}
+        draft["raw_base_lifts"] = "Атлет не знает текущие рабочие веса"
+    else:
+        lifts = parse_base_lifts(clean_text)
+        draft["base_lifts"] = lifts
+        draft["raw_base_lifts"] = clean_text[:MAX_FREE_TEXT]
+
+    _save(user_id, "STEP_INJURIES", draft)
+    msg = f"Рабочие веса записал!\n\n{INJURIES_PROMPT}"
+    return msg, get_step_keyboard("STEP_INJURIES", draft)
+
+
+def _step_injuries(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """4. ТРАВМЫ И СУСТАВЫ"""
+    injuries = list(draft.get("injuries", []))
+
+    if "здоровы" in low:
+        draft["injuries"] = []
+        draft["allow_axial"] = True
+        _save(user_id, "STEP_OTHER_SPORTS", draft)
+        return f"Отлично, никаких ограничений по технике!\n\n{OTHER_SPORTS_PROMPT}", None
+
+    if "готово" in low or "продолжить" in low:
+        draft["injuries"] = injuries
+        # Осевая нагрузка запрещена при проблемах с поясницей (фикс: ключ мог отсутствовать)
+        draft["allow_axial"] = "lower_back" not in injuries
+        _save(user_id, "STEP_OTHER_SPORTS", draft)
+        if injuries:
+            head = "Травмы учтены при фильтрации упражнений!"
+        else:
+            head = "Хорошо, ограничений нет."
+        return f"{head}\n\n{OTHER_SPORTS_PROMPT}", None
+
+    # Выбор конкретных суставов
+    recognized = False
+    if "поясниц" in low or "спин" in low:
+        recognized = True
+        if "lower_back" not in injuries:
+            injuries.append("lower_back")
+    if "колен" in low:
+        recognized = True
+        if "knees" not in injuries:
+            injuries.append("knees")
+    if "плеч" in low:
+        recognized = True
+        if "shoulders" not in injuries:
+            injuries.append("shoulders")
+    if "локт" in low or "кист" in low:
+        recognized = True
+        for tag in ("elbows", "wrists"):
+            if tag not in injuries:
+                injuries.append(tag)
+
+    if not recognized:
+        return _reprompt(state, draft)
+
+    draft["injuries"] = injuries
+    draft["allow_axial"] = "lower_back" not in injuries
+    _save(user_id, "STEP_INJURIES", draft)
+    labels = ", ".join(JOINT_LABELS.get(j, j) for j in injuries)
+    return (
+        f"Отмечено: {labels}.\n"
+        "Добавь еще или нажми «Готово (продолжить) ➡️»",
+        get_step_keyboard("STEP_INJURIES", draft),
+    )
+
+
+def _step_other_sports(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """5. ДРУГИЕ НАГРУЗКИ И ДОБАВКИ (один вопрос)"""
+    draft["other_sports"] = clean_text[:MAX_FREE_TEXT]
+    _save(user_id, "STEP_LOCATION", draft)
+    return (
+        f"Принято, учту это при расчёте объёма!\n\n{LOCATION_PROMPT}",
+        get_step_keyboard("STEP_LOCATION", draft),
+    )
+
+
+def _step_supplements(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """6. ДОБАВКИ (для анкет, начатых до объединения вопросов)"""
+    draft["supplements"] = clean_text[:MAX_FREE_TEXT]
+    _save(user_id, "STEP_LOCATION", draft)
+    return LOCATION_PROMPT, get_step_keyboard("STEP_LOCATION", draft)
+
+
+def _step_location(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """7. МЕСТО ТРЕНИРОВОК (одно или несколько)"""
+    places = parse_locations(clean_text)
+    if not places:
+        return _reprompt(state, draft)
+
+    draft["locations"] = places
+    draft["location_type"] = places[0] if len(places) == 1 else locations.MIXED
+    draft["location_equipment"] = {}
+    draft["equipment_index"] = 0
+    draft["equipment"] = ["bodyweight"]
+    _save(user_id, "STEP_EQUIPMENT", draft)
+
+    head = ""
+    if len(places) > 1:
+        names = ", ".join(locations.LOCATION_LABELS[loc].lower() for loc in places)
+        head = (f"Понял, будешь тренироваться в нескольких местах: {names}. "
+                "Инвентарь у них разный, поэтому спрошу про каждое место отдельно.\n\n")
+    return head + equipment_prompt(places, 0), None
+
+
+def _step_equipment(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """8. ЧЕК-ЛИСТ ОБОРУДОВАНИЯ (для каждого места)"""
+    tags = parse_equipment(clean_text)
+    if tags is None:
+        return _reprompt(state, draft)
+
+    places = draft_places(draft)
+    index = min(int(draft.get("equipment_index") or 0), len(places) - 1)
+    loc_equipment = dict(draft.get("location_equipment") or {})
+    # Собственный вес доступен всегда; порядок детерминирован
+    loc_equipment[places[index]] = ["bodyweight"] + sorted(tags)
+    draft["location_equipment"] = loc_equipment
+
+    if index + 1 < len(places):
+        draft["equipment_index"] = index + 1
+        _save(user_id, "STEP_EQUIPMENT", draft)
+        saved_line = f"✅ {locations.label(places[index])}: сохранил (позиций из списка: {len(tags)})."
+        return f"{saved_line}\n\n{equipment_prompt(places, index + 1)}", None
+
+    # Общий инвентарь атлета — объединение по местам (по нему считаются диапазоны весов и т. п.)
+    draft["equipment"] = ["bodyweight"] + sorted({t for tags_ in loc_equipment.values() for t in tags_} - {"bodyweight"})
+    _save(user_id, "STEP_SCHEDULE", draft)
+    if len(places) == 1:
+        saved_line = f"✅ Инвентарь сохранен (позиций из списка: {len(tags)})."
+    else:
+        saved_line = f"✅ {locations.label(places[index])}: сохранил (позиций из списка: {len(tags)}). Инвентарь по всем местам записан."
+    return f"{saved_line}\n\n{schedule_prompt(places)}", get_step_keyboard("STEP_SCHEDULE", draft)
+
+
+def _step_schedule(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """8.1. РАСПИСАНИЕ: ДНИ НЕДЕЛИ + ДЛИТЕЛЬНОСТЬ (+ МЕСТО ПО ДНЯМ)"""
+    places = draft_places(draft)
+    schedule = parse_mixed_schedule(clean_text, places) if len(places) > 1 else parse_schedule(clean_text)
+    if schedule is None:
+        return _reprompt(state, draft)
+
+    draft["training_days"] = schedule["days"]
+    draft["session_minutes_by_day"] = {str(d): m for d, m in schedule["minutes_by_day"].items()}
+    draft["session_ranges_by_day"] = {str(d): list(r) for d, r in (schedule.get("ranges_by_day") or {}).items()}
+    draft["days_per_week"] = len(schedule["days"])
+    avg_minutes = round(sum(schedule["minutes_by_day"].values()) / len(schedule["minutes_by_day"]))
+    draft["session_minutes"] = avg_minutes
+
+    ack = (
+        f"Принял расписание: {format_schedule_short(schedule)}.\n"
+        "🔔 Напомню вечером накануне и утром в день тренировки (отключить — /reminders_off)."
+    )
+
+    if len(places) == 1:
+        _set_day_locations(draft, {d: places[0] for d in schedule["days"]})
+        return _after_equipment_and_schedule(user_id, draft, ack)
+
+    by_day = schedule.get("locations_by_day")
+    if by_day:
+        _set_day_locations(draft, by_day)
+        return _after_equipment_and_schedule(user_id, draft, f"{ack}\n📍 {format_day_locations(by_day)}.")
+
+    _save(user_id, "STEP_DAY_LOCATIONS", draft)
+    return f"{ack}\n\n{day_locations_prompt(schedule['days'], places)}", get_step_keyboard("STEP_DAY_LOCATIONS", draft)
+
+
+def _step_day_locations(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """8.1b. МЕСТО ПО ДНЯМ (если выбрано несколько мест)"""
+    places = draft_places(draft)
+    days = [int(d) for d in draft.get("training_days") or []]
+    by_day = parse_day_locations(clean_text, days, places)
+    if by_day is None:
+        return _reprompt(state, draft)
+    _set_day_locations(draft, by_day)
+    ack = f"📍 Места по дням: {format_day_locations(by_day)}.\n({format_location_split(by_day)})"
+    return _after_equipment_and_schedule(user_id, draft, ack)
+
+
+def _step_weights_range(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """8.2. ДИАПАЗОН ВЕСОВ ГАНТЕЛЕЙ / БЛИНОВ (если есть)"""
+    equip = set(draft.get("equipment") or [])
+    weights_range = parse_weights_range(
+        clean_text, need_dumbbells="dumbbells" in equip, need_barbell="barbell" in equip
+    )
+    if weights_range is None:
+        return _reprompt(state, draft)
+
+    draft["weights_range"] = weights_range
+    draft["raw_weights_range"] = clean_text[:MAX_FREE_TEXT]
+    ack = (
+        "Ряд весов записал: программа и прогрессия будут строиться только из того, что у тебя реально есть."
+        if weights_range else
+        "Принял, считаю набор весов стандартным."
+    )
+    return _after_schedule(user_id, draft, ack)
+
+
+def _step_edit_schedule(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """СМЕНА РАСПИСАНИЯ ПО КОМАНДЕ /schedule (анкета заново не проходится)"""
+    if low in ("отмена", "/cancel", "cancel"):
+        db.update_fsm_state(user_id, "ACTIVE", {})
+        return "Ок, расписание не менял.", None
+    places = locations.ordered(db.get_location_equipment(user_id))
+
+    if state == "EDIT_SCHEDULE":
+        schedule = parse_mixed_schedule(clean_text, places) if len(places) > 1 else parse_schedule(clean_text)
+        if schedule is None:
+            return _reprompt(state, draft)
+        if len(places) > 1 and not schedule.get("locations_by_day"):
+            # дни приняты, но где тренироваться в каждый из них — спросим отдельно (расписание пока не записываем)
+            db.set_fsm(user_id, "EDIT_DAY_LOCATIONS", {
+                "edit_days": schedule["days"],
+                "edit_minutes": {str(d): m for d, m in schedule["minutes_by_day"].items()},
+                "edit_ranges": {str(d): list(r) for d, r in (schedule.get("ranges_by_day") or {}).items()},
+                "locations": places,
+            })
+            return day_locations_prompt(schedule["days"], places), get_step_keyboard("EDIT_DAY_LOCATIONS", {})
+        by_day = schedule.get("locations_by_day")
+    else:
+        days = [int(d) for d in draft.get("edit_days") or []]
+        by_day = parse_day_locations(clean_text, days, places)
+        if by_day is None:
+            return _reprompt(state, draft)
+        schedule = {"days": days, "minutes_by_day": {int(k): int(v) for k, v in (draft.get("edit_minutes") or {}).items()}}
+        if draft.get("edit_ranges"):
+            schedule["ranges_by_day"] = {int(k): (int(v[0]), int(v[1])) for k, v in draft["edit_ranges"].items()}
+
+    old = db.get_user_profile(user_id) or {}
+    # Одно место — все дни там; места, в которых атлет бывает, закреплены анкетой
+    if not by_day:
+        by_day = {d: (places[0] if places else locations.primary_location(locations.locations_by_day(old))) for d in schedule["days"]}
+    old_locations = locations.day_locations(old)
+    db.save_schedule(user_id, schedule["days"], schedule["minutes_by_day"], by_day, schedule.get("ranges_by_day") or {})
+    db.update_fsm_state(user_id, "ACTIVE", {})
+    msg = f"✅ Расписание обновлено: {format_schedule_short(schedule)}.\n🔔 Напоминания придут по новым дням."
+    if len(set(by_day.values())) > 1 or len(places) > 1:
+        msg += f"\n📍 {format_day_locations(by_day)}."
+    new_locations = [by_day[d] for d in sorted(by_day)]
+    if old.get("days_per_week") and old["days_per_week"] != len(schedule["days"]):
+        msg += "\nЧисло тренировок в неделю изменилось — чтобы программа это учла, пересобери её: /generate да"
+    elif old_locations != new_locations and len(places) > 1:
+        msg += "\nМеста тренировок по дням изменились — чтобы программа под них подстроилась, пересобери её: /generate да"
+    return msg, None
+
+
+def _step_split(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """8.3. ЖЕЛАЕМЫЙ СПЛИТ (только опытные)"""
+    split = parse_split(clean_text)
+    if split is None:
+        return _reprompt(state, draft)
+
+    draft["split_preference"] = split
+    _save(user_id, "STEP_PROGRAM_CHOICE", draft)
+    msg = f"Записал формат сплита: {SPLIT_LABELS[split]}.\n\n{PROGRAM_CHOICE_PROMPT}"
+    return msg, get_step_keyboard("STEP_PROGRAM_CHOICE", draft)
+
+
+def _step_program_choice(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """9. ВЫБОР: СВОЯ ПРОГРАММА ИЛИ AI-ГЕНЕРАЦИЯ"""
+    # Сначала проверяем «с нуля» / «нет», иначе фразы вроде «нет своей программы» уйдут не туда
+    wants_generate = bool(re.search(r"с нуля|состав|\bнет\b", low))
+    wants_custom = bool(re.search(r"своя|свою|есть", low))
+
+    if wants_generate:
+        if draft.get("training_exp") != "beginner":
+            # у новичка приоритетов нет — программа просто сбалансированная; остальных спрашиваем об упоре
+            _save(user_id, "STEP_MUSCLE_PREFS", draft)
+            return MUSCLE_PREFS_PROMPT, get_step_keyboard("STEP_MUSCLE_PREFS", draft)
+        db.finish_onboarding(user_id, draft, draft.get("equipment", []))
+        return ACTION_GENERATE_PROGRAM, None
+
+    if wants_custom:
+        _save(user_id, "WAIT_CUSTOM_PROGRAM", draft)
+        return CUSTOM_PROGRAM_PROMPT, None
+
+    return _reprompt(state, draft)
+
+
+def _step_muscle_prefs(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """9.1. ПРЕДПОЧТЕНИЯ ПО ГРУППАМ МЫШЦ (не новички, перед генерацией)"""
+    prefs = parse_muscle_prefs(clean_text)
+    if prefs is None:
+        return _reprompt(state, draft)
+
+    draft["muscle_focus"] = prefs["focus"]
+    draft["muscle_skip"] = prefs["skip"]
+    draft["raw_muscle_prefs"] = clean_text[:MAX_FREE_TEXT] if (prefs["focus"] or prefs["skip"]) else None
+    db.finish_onboarding(user_id, draft, draft.get("equipment", []))
+    return ACTION_GENERATE_PROGRAM, None
+
+
+def _step_custom_program(user_id: int, clean_text: str, low: str, draft: dict, state: str) -> Response:
+    """10. ПАРСИНГ СВОЕЙ ПРОГРАММЫ"""
+    if len(clean_text) < MIN_PROGRAM_LEN:
+        return _reprompt(state, draft)
+
+    draft["raw_program_text"] = clean_text
+    db.finish_onboarding(user_id, draft, draft.get("equipment", []))
+    return ACTION_PARSE_CUSTOM_PROGRAM, None
+
+
+_STEP_HANDLERS = {
+    "STEP_GOAL": _step_goal,
+    "STEP_STATS": _step_stats,
+    "STEP_EXPERIENCE": _step_experience,
+    "STEP_BASE_LIFTS": _step_base_lifts,
+    "STEP_INJURIES": _step_injuries,
+    "STEP_OTHER_SPORTS": _step_other_sports,
+    "STEP_SUPPLEMENTS": _step_supplements,
+    "STEP_LOCATION": _step_location,
+    "STEP_EQUIPMENT": _step_equipment,
+    "STEP_SCHEDULE": _step_schedule,
+    "STEP_DAY_LOCATIONS": _step_day_locations,
+    "STEP_WEIGHTS_RANGE": _step_weights_range,
+    "EDIT_SCHEDULE": _step_edit_schedule,
+    "EDIT_DAY_LOCATIONS": _step_edit_schedule,
+    "STEP_SPLIT": _step_split,
+    "STEP_PROGRAM_CHOICE": _step_program_choice,
+    "STEP_MUSCLE_PREFS": _step_muscle_prefs,
+    "WAIT_CUSTOM_PROGRAM": _step_custom_program,
+}
+
+
 def _handle_step(user_id: int, text: str, user_data: dict) -> Response:
     """
     Основной диспетчер FSM (один шаг вперёд). Снаружи его вызывает handle_onboarding_step, которая добавляет «Назад».
@@ -1133,16 +1519,8 @@ def _handle_step(user_id: int, text: str, user_data: dict) -> Response:
     clean_text = (text or "").strip()
     low = _norm(clean_text)
 
-    # ---------------- 1. ПРИВЕТСТВИЕ И СТАРТ ----------------
     if state == "NEW":
-        _save(user_id, "STEP_GOAL", draft)
-        msg = (
-            "Привет, атлет! Я твой персональный AI-тренер по силовой подготовке. 🏋️‍♂️\n\n"
-            "Я веду прогрессию нагрузок, слежу за объемами, рассчитываю рабочие веса "
-            "и учитываю твои ограничения по суставам.\n\n"
-            "Давай настроим твой профиль. Выбери свою главную цель:"
-        )
-        return msg, get_step_keyboard("STEP_GOAL", draft)
+        return _step_new(user_id, draft)
 
     # Анкета, начатая до объединения вопросов о частоте и длительности в один шаг
     if state in ("STEP_FREQUENCY", "STEP_SESSION_DURATION"):
@@ -1153,342 +1531,10 @@ def _handle_step(user_id: int, text: str, user_data: dict) -> Response:
     if not clean_text:
         return _reprompt(state, draft)
 
-    # ---------------- 2. ЦЕЛЬ ----------------
-    if state == "STEP_GOAL":
-        goal = parse_goal(clean_text)
-        if goal is None:
-            return _reprompt(state, draft)
-
-        draft["goal"] = goal
-        _save(user_id, "STEP_STATS", draft)
-        return STATS_PROMPT, None
-
-    # ---------------- 3. ЗАМЕРЫ (РОСТ, ВЕС, ВОЗРАСТ) ----------------
-    if state == "STEP_STATS":
-        stats = parse_stats(clean_text)
-        if stats is None:
-            return _reprompt(state, draft)
-
-        draft.update(stats)
-        draft["raw_stats"] = clean_text[:MAX_FREE_TEXT]
-        _save(user_id, "STEP_EXPERIENCE", draft)
-        msg = (
-            f"Зафиксировал: {stats['age']} лет, рост {stats['height']:g} см, вес {stats['weight']:g} кг.\n\n"
-            f"{EXPERIENCE_QUESTION}"
-        )
-        return msg, get_step_keyboard("STEP_EXPERIENCE", draft)
-
-    # ---------------- 3.1. ОПЫТ ТРЕНИРОВОК ----------------
-    if state == "STEP_EXPERIENCE":
-        level = parse_experience(clean_text)
-        if level is None:
-            return _reprompt(state, draft)
-
-        draft["training_exp"] = level
-        draft["injuries"] = []
-
-        if level == "beginner":
-            _save(user_id, "STEP_INJURIES", draft)
-            msg = f"Принял!\n\n{INJURIES_PROMPT}"
-            return msg, get_step_keyboard("STEP_INJURIES", draft)
-
-        _save(user_id, "STEP_BASE_LIFTS", draft)
-        return f"Принял!\n\n{BASE_LIFTS_PROMPT}", None
-
-    # ---------------- 3.2. БАЗОВЫЕ ПОКАЗАТЕЛИ (для не новичков) ----------------
-    if state == "STEP_BASE_LIFTS":
-        if len(clean_text) < MIN_BASE_LIFTS_LEN:
-            return _reprompt(state, draft)
-
-        if is_base_lifts_skip(clean_text):
-            draft["base_lifts"] = {}
-            draft["raw_base_lifts"] = "Атлет не знает текущие рабочие веса"
-        else:
-            lifts = parse_base_lifts(clean_text)
-            draft["base_lifts"] = lifts
-            draft["raw_base_lifts"] = clean_text[:MAX_FREE_TEXT]
-
-        _save(user_id, "STEP_INJURIES", draft)
-        msg = f"Рабочие веса записал!\n\n{INJURIES_PROMPT}"
-        return msg, get_step_keyboard("STEP_INJURIES", draft)
-
-    # ---------------- 4. ТРАВМЫ И СУСТАВЫ ----------------
-    if state == "STEP_INJURIES":
-        injuries = list(draft.get("injuries", []))
-
-        if "здоровы" in low:
-            draft["injuries"] = []
-            draft["allow_axial"] = True
-            _save(user_id, "STEP_OTHER_SPORTS", draft)
-            return f"Отлично, никаких ограничений по технике!\n\n{OTHER_SPORTS_PROMPT}", None
-
-        if "готово" in low or "продолжить" in low:
-            draft["injuries"] = injuries
-            # Осевая нагрузка запрещена при проблемах с поясницей (фикс: ключ мог отсутствовать)
-            draft["allow_axial"] = "lower_back" not in injuries
-            _save(user_id, "STEP_OTHER_SPORTS", draft)
-            if injuries:
-                head = "Травмы учтены при фильтрации упражнений!"
-            else:
-                head = "Хорошо, ограничений нет."
-            return f"{head}\n\n{OTHER_SPORTS_PROMPT}", None
-
-        # Выбор конкретных суставов
-        recognized = False
-        if "поясниц" in low or "спин" in low:
-            recognized = True
-            if "lower_back" not in injuries:
-                injuries.append("lower_back")
-        if "колен" in low:
-            recognized = True
-            if "knees" not in injuries:
-                injuries.append("knees")
-        if "плеч" in low:
-            recognized = True
-            if "shoulders" not in injuries:
-                injuries.append("shoulders")
-        if "локт" in low or "кист" in low:
-            recognized = True
-            for tag in ("elbows", "wrists"):
-                if tag not in injuries:
-                    injuries.append(tag)
-
-        if not recognized:
-            return _reprompt(state, draft)
-
-        draft["injuries"] = injuries
-        draft["allow_axial"] = "lower_back" not in injuries
-        _save(user_id, "STEP_INJURIES", draft)
-        labels = ", ".join(JOINT_LABELS.get(j, j) for j in injuries)
-        return (
-            f"Отмечено: {labels}.\n"
-            "Добавь еще или нажми «Готово (продолжить) ➡️»",
-            get_step_keyboard("STEP_INJURIES", draft),
-        )
-
-    # ---------------- 5. ДРУГИЕ НАГРУЗКИ И ДОБАВКИ (один вопрос) ----------------
-    if state == "STEP_OTHER_SPORTS":
-        draft["other_sports"] = clean_text[:MAX_FREE_TEXT]
-        _save(user_id, "STEP_LOCATION", draft)
-        return (
-            f"Принято, учту это при расчёте объёма!\n\n{LOCATION_PROMPT}",
-            get_step_keyboard("STEP_LOCATION", draft),
-        )
-
-    # ---------------- 6. ДОБАВКИ (для анкет, начатых до объединения вопросов) ----------------
-    if state == "STEP_SUPPLEMENTS":
-        draft["supplements"] = clean_text[:MAX_FREE_TEXT]
-        _save(user_id, "STEP_LOCATION", draft)
-        return LOCATION_PROMPT, get_step_keyboard("STEP_LOCATION", draft)
-
-    # ---------------- 7. МЕСТО ТРЕНИРОВОК (одно или несколько) ----------------
-    if state == "STEP_LOCATION":
-        places = parse_locations(clean_text)
-        if not places:
-            return _reprompt(state, draft)
-
-        draft["locations"] = places
-        draft["location_type"] = places[0] if len(places) == 1 else locations.MIXED
-        draft["location_equipment"] = {}
-        draft["equipment_index"] = 0
-        draft["equipment"] = ["bodyweight"]
-        _save(user_id, "STEP_EQUIPMENT", draft)
-
-        head = ""
-        if len(places) > 1:
-            names = ", ".join(locations.LOCATION_LABELS[loc].lower() for loc in places)
-            head = (f"Понял, будешь тренироваться в нескольких местах: {names}. "
-                    "Инвентарь у них разный, поэтому спрошу про каждое место отдельно.\n\n")
-        return head + equipment_prompt(places, 0), None
-
-    # ---------------- 8. ЧЕК-ЛИСТ ОБОРУДОВАНИЯ (для каждого места) ----------------
-    if state == "STEP_EQUIPMENT":
-        tags = parse_equipment(clean_text)
-        if tags is None:
-            return _reprompt(state, draft)
-
-        places = draft_places(draft)
-        index = min(int(draft.get("equipment_index") or 0), len(places) - 1)
-        loc_equipment = dict(draft.get("location_equipment") or {})
-        # Собственный вес доступен всегда; порядок детерминирован
-        loc_equipment[places[index]] = ["bodyweight"] + sorted(tags)
-        draft["location_equipment"] = loc_equipment
-
-        if index + 1 < len(places):
-            draft["equipment_index"] = index + 1
-            _save(user_id, "STEP_EQUIPMENT", draft)
-            saved_line = f"✅ {locations.label(places[index])}: сохранил (позиций из списка: {len(tags)})."
-            return f"{saved_line}\n\n{equipment_prompt(places, index + 1)}", None
-
-        # Общий инвентарь атлета — объединение по местам (по нему считаются диапазоны весов и т. п.)
-        draft["equipment"] = ["bodyweight"] + sorted({t for tags_ in loc_equipment.values() for t in tags_} - {"bodyweight"})
-        _save(user_id, "STEP_SCHEDULE", draft)
-        if len(places) == 1:
-            saved_line = f"✅ Инвентарь сохранен (позиций из списка: {len(tags)})."
-        else:
-            saved_line = f"✅ {locations.label(places[index])}: сохранил (позиций из списка: {len(tags)}). Инвентарь по всем местам записан."
-        return f"{saved_line}\n\n{schedule_prompt(places)}", get_step_keyboard("STEP_SCHEDULE", draft)
-
-    # ---------------- 8.1. РАСПИСАНИЕ: ДНИ НЕДЕЛИ + ДЛИТЕЛЬНОСТЬ (+ МЕСТО ПО ДНЯМ) ----------------
-    if state == "STEP_SCHEDULE":
-        places = draft_places(draft)
-        schedule = parse_mixed_schedule(clean_text, places) if len(places) > 1 else parse_schedule(clean_text)
-        if schedule is None:
-            return _reprompt(state, draft)
-
-        draft["training_days"] = schedule["days"]
-        draft["session_minutes_by_day"] = {str(d): m for d, m in schedule["minutes_by_day"].items()}
-        draft["session_ranges_by_day"] = {str(d): list(r) for d, r in (schedule.get("ranges_by_day") or {}).items()}
-        draft["days_per_week"] = len(schedule["days"])
-        avg_minutes = round(sum(schedule["minutes_by_day"].values()) / len(schedule["minutes_by_day"]))
-        draft["session_minutes"] = avg_minutes
-
-        ack = (
-            f"Принял расписание: {format_schedule_short(schedule)}.\n"
-            "🔔 Напомню вечером накануне и утром в день тренировки (отключить — /reminders_off)."
-        )
-
-        if len(places) == 1:
-            _set_day_locations(draft, {d: places[0] for d in schedule["days"]})
-            return _after_equipment_and_schedule(user_id, draft, ack)
-
-        by_day = schedule.get("locations_by_day")
-        if by_day:
-            _set_day_locations(draft, by_day)
-            return _after_equipment_and_schedule(user_id, draft, f"{ack}\n📍 {format_day_locations(by_day)}.")
-
-        _save(user_id, "STEP_DAY_LOCATIONS", draft)
-        return f"{ack}\n\n{day_locations_prompt(schedule['days'], places)}", get_step_keyboard("STEP_DAY_LOCATIONS", draft)
-
-    # ---------------- 8.1b. МЕСТО ПО ДНЯМ (если выбрано несколько мест) ----------------
-    if state == "STEP_DAY_LOCATIONS":
-        places = draft_places(draft)
-        days = [int(d) for d in draft.get("training_days") or []]
-        by_day = parse_day_locations(clean_text, days, places)
-        if by_day is None:
-            return _reprompt(state, draft)
-        _set_day_locations(draft, by_day)
-        ack = f"📍 Места по дням: {format_day_locations(by_day)}.\n({format_location_split(by_day)})"
-        return _after_equipment_and_schedule(user_id, draft, ack)
-
-    # ---------------- 8.2. ДИАПАЗОН ВЕСОВ ГАНТЕЛЕЙ / БЛИНОВ (если есть) ----------------
-    if state == "STEP_WEIGHTS_RANGE":
-        equip = set(draft.get("equipment") or [])
-        weights_range = parse_weights_range(
-            clean_text, need_dumbbells="dumbbells" in equip, need_barbell="barbell" in equip
-        )
-        if weights_range is None:
-            return _reprompt(state, draft)
-
-        draft["weights_range"] = weights_range
-        draft["raw_weights_range"] = clean_text[:MAX_FREE_TEXT]
-        ack = (
-            "Ряд весов записал: программа и прогрессия будут строиться только из того, что у тебя реально есть."
-            if weights_range else
-            "Принял, считаю набор весов стандартным."
-        )
-        return _after_schedule(user_id, draft, ack)
-
-    # ---------------- СМЕНА РАСПИСАНИЯ ПО КОМАНДЕ /schedule (анкета заново не проходится) ----------------
-    if state in ("EDIT_SCHEDULE", "EDIT_DAY_LOCATIONS"):
-        if low in ("отмена", "/cancel", "cancel"):
-            db.update_fsm_state(user_id, "ACTIVE", {})
-            return "Ок, расписание не менял.", None
-        places = locations.ordered(db.get_location_equipment(user_id))
-
-        if state == "EDIT_SCHEDULE":
-            schedule = parse_mixed_schedule(clean_text, places) if len(places) > 1 else parse_schedule(clean_text)
-            if schedule is None:
-                return _reprompt(state, draft)
-            if len(places) > 1 and not schedule.get("locations_by_day"):
-                # дни приняты, но где тренироваться в каждый из них — спросим отдельно (расписание пока не записываем)
-                db.set_fsm(user_id, "EDIT_DAY_LOCATIONS", {
-                    "edit_days": schedule["days"],
-                    "edit_minutes": {str(d): m for d, m in schedule["minutes_by_day"].items()},
-                    "edit_ranges": {str(d): list(r) for d, r in (schedule.get("ranges_by_day") or {}).items()},
-                    "locations": places,
-                })
-                return day_locations_prompt(schedule["days"], places), get_step_keyboard("EDIT_DAY_LOCATIONS", {})
-            by_day = schedule.get("locations_by_day")
-        else:
-            days = [int(d) for d in draft.get("edit_days") or []]
-            by_day = parse_day_locations(clean_text, days, places)
-            if by_day is None:
-                return _reprompt(state, draft)
-            schedule = {"days": days, "minutes_by_day": {int(k): int(v) for k, v in (draft.get("edit_minutes") or {}).items()}}
-            if draft.get("edit_ranges"):
-                schedule["ranges_by_day"] = {int(k): (int(v[0]), int(v[1])) for k, v in draft["edit_ranges"].items()}
-
-        old = db.get_user_profile(user_id) or {}
-        # Одно место — все дни там; места, в которых атлет бывает, закреплены анкетой
-        if not by_day:
-            by_day = {d: (places[0] if places else locations.primary_location(locations.locations_by_day(old))) for d in schedule["days"]}
-        old_locations = locations.day_locations(old)
-        db.save_schedule(user_id, schedule["days"], schedule["minutes_by_day"], by_day, schedule.get("ranges_by_day") or {})
-        db.update_fsm_state(user_id, "ACTIVE", {})
-        msg = f"✅ Расписание обновлено: {format_schedule_short(schedule)}.\n🔔 Напоминания придут по новым дням."
-        if len(set(by_day.values())) > 1 or len(places) > 1:
-            msg += f"\n📍 {format_day_locations(by_day)}."
-        new_locations = [by_day[d] for d in sorted(by_day)]
-        if old.get("days_per_week") and old["days_per_week"] != len(schedule["days"]):
-            msg += "\nЧисло тренировок в неделю изменилось — чтобы программа это учла, пересобери её: /generate да"
-        elif old_locations != new_locations and len(places) > 1:
-            msg += "\nМеста тренировок по дням изменились — чтобы программа под них подстроилась, пересобери её: /generate да"
-        return msg, None
-
-    # ---------------- 8.3. ЖЕЛАЕМЫЙ СПЛИТ (только опытные) ----------------
-    if state == "STEP_SPLIT":
-        split = parse_split(clean_text)
-        if split is None:
-            return _reprompt(state, draft)
-
-        draft["split_preference"] = split
-        _save(user_id, "STEP_PROGRAM_CHOICE", draft)
-        msg = f"Записал формат сплита: {SPLIT_LABELS[split]}.\n\n{PROGRAM_CHOICE_PROMPT}"
-        return msg, get_step_keyboard("STEP_PROGRAM_CHOICE", draft)
-
-    # ---------------- 9. ВЫБОР: СВОЯ ПРОГРАММА ИЛИ AI-ГЕНЕРАЦИЯ ----------------
-    if state == "STEP_PROGRAM_CHOICE":
-        # Сначала проверяем «с нуля» / «нет», иначе фразы вроде «нет своей программы» уйдут не туда
-        wants_generate = bool(re.search(r"с нуля|состав|\bнет\b", low))
-        wants_custom = bool(re.search(r"своя|свою|есть", low))
-
-        if wants_generate:
-            if draft.get("training_exp") != "beginner":
-                # у новичка приоритетов нет — программа просто сбалансированная; остальных спрашиваем об упоре
-                _save(user_id, "STEP_MUSCLE_PREFS", draft)
-                return MUSCLE_PREFS_PROMPT, get_step_keyboard("STEP_MUSCLE_PREFS", draft)
-            db.finish_onboarding(user_id, draft, draft.get("equipment", []))
-            return ACTION_GENERATE_PROGRAM, None
-
-        if wants_custom:
-            _save(user_id, "WAIT_CUSTOM_PROGRAM", draft)
-            return CUSTOM_PROGRAM_PROMPT, None
-
+    handler = _STEP_HANDLERS.get(state)
+    if handler is None:
         return _reprompt(state, draft)
-
-    # ---------------- 9.1. ПРЕДПОЧТЕНИЯ ПО ГРУППАМ МЫШЦ (не новички, перед генерацией) ----------------
-    if state == "STEP_MUSCLE_PREFS":
-        prefs = parse_muscle_prefs(clean_text)
-        if prefs is None:
-            return _reprompt(state, draft)
-
-        draft["muscle_focus"] = prefs["focus"]
-        draft["muscle_skip"] = prefs["skip"]
-        draft["raw_muscle_prefs"] = clean_text[:MAX_FREE_TEXT] if (prefs["focus"] or prefs["skip"]) else None
-        db.finish_onboarding(user_id, draft, draft.get("equipment", []))
-        return ACTION_GENERATE_PROGRAM, None
-
-    # ---------------- 10. ПАРСИНГ СВОЕЙ ПРОГРАММЫ ----------------
-    if state == "WAIT_CUSTOM_PROGRAM":
-        if len(clean_text) < MIN_PROGRAM_LEN:
-            return _reprompt(state, draft)
-
-        draft["raw_program_text"] = clean_text
-        db.finish_onboarding(user_id, draft, draft.get("equipment", []))
-        return ACTION_PARSE_CUSTOM_PROGRAM, None
-
-    return _reprompt(state, draft)
+    return handler(user_id, clean_text, low, draft, state)
 
 # ======================================================================
 # «Назад»: возврат к предыдущему шагу анкеты
