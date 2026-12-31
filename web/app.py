@@ -162,6 +162,10 @@ def _install_hooks(app: Flask, secure_cookies: bool) -> None:
             took = time.monotonic() - g.get("started", time.monotonic())
             if resp.status_code >= 500 or took >= SLOW_API_SECONDS:
                 log.warning("%s %s -> %s за %.1f с", request.method, request.path, resp.status_code, took)
+        elif "Cache-Control" not in resp.headers:
+            # Страница и статика: браузер каждый раз сверяется с сервером (быстрый ответ 304, если файл не менялся),
+            # иначе после обновления сайта можно получить новый index.html со старым app.js и сломанную страницу
+            resp.headers["Cache-Control"] = "no-cache"
         new_token = g.get("new_token")
         if new_token:
             resp.set_cookie(
